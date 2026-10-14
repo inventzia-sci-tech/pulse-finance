@@ -39,7 +39,9 @@ import java.util.TreeSet;
  * @param openingUnrealizedPnl       unrealized PnL already present at that baseline, netted out of
  *                                   every PnL figure so a pre-existing mark-to-market gain is not
  *                                   reported as this period's profit
- * @param multiplier                 contract multiplier in force
+ * @param instrument                 the instrument's reference data in force (D1). Carried
+ *                                   whole rather than as a bare multiplier so a restored
+ *                                   tracker also recovers its currency and quantity scale
  * @param appliedExecutionIds        execution ids already applied. Held as an unordered
  *                                   {@link Set}; use {@link #canonicalExecutionIds()} when
  *                                   serialising, because a checkpoint must be byte-stable and
@@ -53,7 +55,7 @@ public record PositionSnapshot(BigDecimal cash,
                                BigDecimal cumulativeExternalCashFlow,
                                BigDecimal openingEquity,
                                BigDecimal openingUnrealizedPnl,
-                               BigDecimal multiplier,
+                               InstrumentSpec instrument,
                                Set<String> appliedExecutionIds) {
 
     public PositionSnapshot {
@@ -65,10 +67,7 @@ public record PositionSnapshot(BigDecimal cash,
         Objects.requireNonNull(cumulativeExternalCashFlow, "cumulativeExternalCashFlow");
         Objects.requireNonNull(openingEquity, "openingEquity");
         Objects.requireNonNull(openingUnrealizedPnl, "openingUnrealizedPnl");
-        Objects.requireNonNull(multiplier, "multiplier");
-        if (multiplier.signum() <= 0) {
-            throw new IllegalArgumentException("multiplier must be strictly positive: " + multiplier);
-        }
+        Objects.requireNonNull(instrument, "instrument");
         if (signedPosition.signum() == 0 && signedNotional.signum() != 0) {
             throw new IllegalArgumentException(
                     "a flat position cannot carry a cost notional: " + signedNotional);

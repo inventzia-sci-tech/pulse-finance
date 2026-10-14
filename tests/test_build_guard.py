@@ -45,8 +45,11 @@ def staged_artifacts():
     """
     from conftest import unavailable
 
-    if _JAR.is_file() and _DIGEST.is_file():
+    if _JAR.is_file() and _DIGEST.is_file() and _staged_is_current():
         return
+    # Note "current", not merely "present". Staging only when the jar is absent left every test
+    # getting a STALE verdict after any Java source change, which is the normal case in
+    # development: the guard was right and the fixture was wrong.
     if shutil.which("mvn") is None or shutil.which("java") is None:
         unavailable("mvn and a JDK are required to stage the jar these guards check")
     out = subprocess.run(["bash", str(_REPO / "stage-runtime-jar.sh")],
@@ -63,6 +66,18 @@ def staged(tmp_path, staged_artifacts):
     yield
     shutil.copy(jar_backup, _JAR)
     shutil.copy(digest_backup, _DIGEST)
+
+
+def _staged_is_current() -> bool:
+    """Whether the recorded input digest still matches the sources in this tree."""
+    import sys
+    if str(_REPO) not in sys.path:
+        sys.path.insert(0, str(_REPO))
+    try:
+        import _build_backend
+        return _DIGEST.read_text(encoding="utf-8").strip() == _build_backend.inputs_digest()
+    except Exception:                                   # noqa: BLE001
+        return False
 
 
 def _rewrite_jar(transform) -> None:

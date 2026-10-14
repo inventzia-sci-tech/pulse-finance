@@ -13,41 +13,65 @@ A universal accounting model is not the goal; a *written* one is.
 
 ## D1. Instrument and quantity model
 
-**Recommendation: an `InstrumentSpec` looked up beside the events, never carried on them.**
+**DECIDED and implemented.** `InstrumentSpec` is reference data looked up beside the events, never
+carried on them:
 
 ```java
 record InstrumentSpec(String instrumentId,
-                      BigDecimal multiplier,     // contract size; 1 for cash equities
-                      String currency,           // ISO 4217 code
-                      int quantityScale) {}      // 0 for the first release: whole units only
+                      BigDecimal multiplier,     // contract size; 1 for cash, 1000 for CL
+                      String currency,           // ISO 4217, the single source
+                      int quantityScale) {}      // 0; see WIRE_MAX_QUANTITY_SCALE
 ```
 
-Notional is always `quantity × price × multiplier`, with price quoted **per unit** as the market
+Notional is always `quantity x price x multiplier`, with price quoted **per unit** as the market
 quotes it.
 
-**Why not on the event.** A multiplier is a property of the instrument, not of a fill. Putting it on
-every event lets two events disagree about the same contract, and there is no principled way to
-resolve that disagreement at read time. It also bloats every row for a value that changes roughly
-never.
+**Why not on the event.** A multiplier belongs to the contract, not to a fill. On every event, two
+events can disagree about one instrument and nothing resolves that at read time; it also repeats a
+value that changes roughly never.
 
-**Why not folded into the price**, which is what the old system appears to have done (nothing in the
-reviewed classes applies a multiplier at all): it destroys the ability to display a real price,
-makes a position's mark incomparable with the market data it came from, and silently changes meaning
-the first time someone marks from a quote feed instead of a fill.
+**Why not folded into the price**, which is what the old system appears to have done, since nothing
+in the reviewed classes applies a multiplier at all: it destroys the ability to display a real price
+and makes a position's mark incomparable with the market data it came from.
 
-**Quantities are whole numbers for the first release.** `quantityScale = 0`. The kernel already
-enforces this and says why: `Position.signedPosition` is `int64`, so a fractional position cannot be
-published faithfully, and the kernel must not be able to reach a state its own wire format cannot
-express. Relaxing it means relaxing both together, as a version bump.
+### The three sub-decisions
+
+**Quantity scale is a real field, honoured by the kernel.** `requireQuantityScale` validates against
+`instrument.quantityScale()` rather than hardcoding whole numbers, so relaxing it is a data change
+rather than a code change.
+
+That creates a trap, and `InstrumentSpec` closes it: a spec could otherwise declare a scale that
+`Position.signedPosition` (`int64`) cannot publish, letting the kernel reach a state its own schema
+cannot express, with the failure surfacing at publication rather than construction. So
+`WIRE_MAX_QUANTITY_SCALE` is **0** and a larger scale is refused at construction, naming the
+reason. Raising it is one coordinated change in one direction: widen the schema's `signedPosition`
+to a decimal, regenerate, bump the wire version, then raise the constant.
+
+**No version field.** Reproducing a historical interpretation would need the spec that was *in
+force*, because a multiplier corrected after the fact silently re-prices the past. Accepted as out
+of scope for the first release. Two consequences to carry forward rather than forget:
+
+- a correction is **not detectable at recovery**, so a restored tracker cannot tell it was computed
+  under different reference data;
+- **D4's instrument-versioning item is therefore unmet by design**, not by oversight. It must be
+  revisited the first time a contract specification is corrected.
+
+**Currency lives on the spec alone.** The legacy `PositionState` restated it on every row; here the
+spec owns it, so a published datum derives it rather than declaring it and two sources cannot
+disagree. The kernel enforces it: `applyFee(amount, currency)` and
+`applyExternalCashFlow(amount, currency)` reject a mismatch instead of adding unlike amounts, and
+the message says converting is a deliberate cash-flow event rather than a side effect of booking a
+fee. `PositionSnapshot` carries the whole spec, so a restored tracker recovers its currency and
+scale too, not only its multiplier.
 
 **Consequences accepted.** No crypto, no fractional FX, no fractional-share brokers in v1. A reverse
-split producing an odd-lot remainder has no representation yet; the old code silently truncated it
-with a `(long)` cast under its own `// TODO`; refusing is better than truncating, and the corporate
-action spec will have to decide between cash-in-lieu and a fractional carve-out.
+split producing an odd-lot remainder still has no representation; the old code truncated it with a
+`(long)` cast under its own `// TODO`, and refusing beats truncating until the corporate-action work
+chooses between cash-in-lieu and a fractional carve-out.
 
-**What pins it.** A fixture set for a multiplied contract (CL at 1,000 bbl) parallel to the existing
-`multiplier = 1` set, asserting that notionals, realized PnL and unrealized PnL all scale by exactly
-the multiplier and that nothing else changes.
+**What pins it.** `InstrumentSpecTest` (7 tests) plus the `multiplied-contract-cl` fixture, which
+asserts notionals, realized and unrealized PnL all scale by exactly the multiplier. Mutation-tested:
+dropping the wire-scale ceiling, the currency check, or the quantity-scale check each fails a test.
 
 ---
 

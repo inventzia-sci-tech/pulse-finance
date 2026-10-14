@@ -77,7 +77,8 @@ public final class PositionTracker {
     private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
     private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
 
-    private final BigDecimal multiplier;
+    /** Reference data for this instrument (D1): multiplier, currency, quantity scale. */
+    private final InstrumentSpec instrument;
 
     /** The reporting baseline: equity at the start of the period this tracker measures. */
     private final BigDecimal openingEquity;
@@ -103,13 +104,13 @@ public final class PositionTracker {
     /** Execution ids already applied, for D4 duplicate rejection. */
     private final Set<String> appliedExecutionIds;
 
-    private PositionTracker(BigDecimal multiplier, BigDecimal openingEquity,
+    private PositionTracker(InstrumentSpec instrument, BigDecimal openingEquity,
                             BigDecimal openingUnrealizedPnl, BigDecimal signedPosition,
                             BigDecimal signedNotional, BigDecimal cash,
                             BigDecimal grossRealizedPnl, BigDecimal cumulativeFees,
                             BigDecimal cumulativeExternalCashFlow,
                             Set<String> appliedExecutionIds) {
-        this.multiplier = multiplier;
+        this.instrument = instrument;
         this.openingEquity = openingEquity;
         this.openingUnrealizedPnl = openingUnrealizedPnl;
         this.signedPosition = signedPosition;
@@ -128,14 +129,9 @@ public final class PositionTracker {
     // the second and third, and got the second's baseline wrong.
     // ------------------------------------------------------------------
 
-    /** A tracker starting flat, with no cash and a unit multiplier. */
-    public static PositionTracker startingFlat() {
-        return startingFlat(BigDecimal.ONE);
-    }
-
-    /** A tracker starting flat with the given contract multiplier (D1). */
-    public static PositionTracker startingFlat(BigDecimal multiplier) {
-        return new PositionTracker(requirePositive(multiplier, "multiplier"),
+    /** A tracker starting flat for the given instrument. */
+    public static PositionTracker startingFlat(InstrumentSpec instrument) {
+        return new PositionTracker(Objects.requireNonNull(instrument, "instrument"),
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
     }
@@ -159,26 +155,26 @@ public final class PositionTracker {
      */
     public static PositionTracker openingPeriod(BigDecimal openingCash, BigDecimal openingPosition,
                                                 BigDecimal openingVwap, BigDecimal openingMark,
-                                                BigDecimal multiplier) {
-        requirePositive(multiplier, "multiplier");
+                                                InstrumentSpec instrument) {
+        Objects.requireNonNull(instrument, "instrument");
         Objects.requireNonNull(openingCash, "openingCash");
-        requireIntegral(Objects.requireNonNull(openingPosition, "openingPosition"),
-                "openingPosition");
+        requireQuantityScale(Objects.requireNonNull(openingPosition, "openingPosition"),
+                "openingPosition", instrument);
         requirePublishable(openingPosition, "openingPosition");
 
         if (openingPosition.signum() == 0) {
-            return new PositionTracker(multiplier, openingCash, BigDecimal.ZERO,
+            return new PositionTracker(instrument, openingCash, BigDecimal.ZERO,
                     BigDecimal.ZERO, BigDecimal.ZERO, openingCash,
                     BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
         }
         Objects.requireNonNull(openingVwap, "openingVwap");
         Objects.requireNonNull(openingMark, "openingMark");
         BigDecimal notional = openingPosition.multiply(openingVwap);
-        BigDecimal baseline = openingCash.add(openingPosition.multiply(openingMark)
-                .multiply(multiplier));
+        BigDecimal mult = instrument.multiplier();
+        BigDecimal baseline = openingCash.add(openingPosition.multiply(openingMark).multiply(mult));
         BigDecimal openingUnrealized = openingPosition.multiply(openingMark.subtract(openingVwap))
-                .multiply(multiplier);
-        return new PositionTracker(multiplier, baseline, openingUnrealized, openingPosition,
+                .multiply(mult);
+        return new PositionTracker(instrument, baseline, openingUnrealized, openingPosition,
                 notional, openingCash, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
     }
 
@@ -192,9 +188,9 @@ public final class PositionTracker {
      */
     public static PositionTracker restore(PositionSnapshot s) {
         Objects.requireNonNull(s, "snapshot");
-        requireIntegral(s.signedPosition(), "snapshot.signedPosition");
+        requireQuantityScale(s.signedPosition(), "snapshot.signedPosition", s.instrument());
         requirePublishable(s.signedPosition(), "snapshot.signedPosition");
-        return new PositionTracker(s.multiplier(), s.openingEquity(), s.openingUnrealizedPnl(),
+        return new PositionTracker(s.instrument(), s.openingEquity(), s.openingUnrealizedPnl(),
                 s.signedPosition(), s.signedNotional(), s.cash(), s.grossRealizedPnl(),
                 s.cumulativeFees(), s.cumulativeExternalCashFlow(), s.appliedExecutionIds());
     }
@@ -203,7 +199,7 @@ public final class PositionTracker {
     public PositionSnapshot snapshot() {
         return new PositionSnapshot(cash, signedPosition, signedNotional, grossRealizedPnl,
                 cumulativeFees, cumulativeExternalCashFlow, openingEquity, openingUnrealizedPnl,
-                multiplier, appliedExecutionIds);
+                instrument, appliedExecutionIds);
     }
 
     // ------------------------------------------------------------------
@@ -235,7 +231,7 @@ public final class PositionTracker {
                                    BigDecimal fee, String executionId) {
         Objects.requireNonNull(side, "side");
         requirePositive(quantity, "quantity");
-        requireIntegral(quantity, "quantity");
+        requireQuantityScale(quantity, "quantity", instrument);
         requireFinitePrice(price, "price");
         Objects.requireNonNull(fee, "fee");
         if (fee.signum() < 0) {
@@ -249,7 +245,7 @@ public final class PositionTracker {
         // ---- compute the whole next state into locals; assign nothing yet ----
         BigDecimal signedQuantity = quantity.multiply(BigDecimal.valueOf(side.sign()));
         BigDecimal positionBefore = signedPosition;
-        BigDecimal consideration = quantity.multiply(price).multiply(multiplier);
+        BigDecimal consideration = quantity.multiply(price).multiply(instrument.multiplier());
 
         BigDecimal nextCash = cash.subtract(consideration.multiply(BigDecimal.valueOf(side.sign())));
         BigDecimal nextFees = cumulativeFees;
@@ -299,7 +295,7 @@ public final class PositionTracker {
                     BigDecimal.valueOf(side.sign()));
             BigDecimal realized = signedClosedQuantity.multiply(price).negate()
                     .subtract(costRemoved)
-                    .multiply(multiplier);
+                    .multiply(instrument.multiplier());
             nextGross = grossRealizedPnl.add(realized);
 
             BigDecimal remainder = quantity.subtract(closedQuantity);
@@ -344,11 +340,24 @@ public final class PositionTracker {
         return outcome;
     }
 
-    /** A standalone fee (a commission billed separately from its fill). */
+    /** A standalone fee in the instrument's own currency. */
     public void applyFee(BigDecimal fee) {
         requirePositive(fee, "fee");
         cash = cash.subtract(fee);
         cumulativeFees = cumulativeFees.add(fee);
+    }
+
+    /**
+     * A standalone fee, with its currency stated.
+     *
+     * <p>Rejected unless it matches the instrument's currency. The spec is the single source for
+     * currency (D1), and adding unlike amounts silently is how a book comes to report a number
+     * that means nothing. Converting is a deliberate operation that belongs to a cash-flow event,
+     * not to a side effect of booking a fee.
+     */
+    public void applyFee(BigDecimal fee, String currency) {
+        requireSameCurrency(currency, "fee");
+        applyFee(fee);
     }
 
     /**
@@ -361,6 +370,12 @@ public final class PositionTracker {
         Objects.requireNonNull(amount, "amount");
         cash = cash.add(amount);
         cumulativeExternalCashFlow = cumulativeExternalCashFlow.add(amount);
+    }
+
+    /** An external cash flow, with its currency stated; rejected unless it matches (D1). */
+    public void applyExternalCashFlow(BigDecimal amount, String currency) {
+        requireSameCurrency(currency, "cash flow");
+        applyExternalCashFlow(amount);
     }
 
     // ------------------------------------------------------------------
@@ -378,7 +393,14 @@ public final class PositionTracker {
 
     public BigDecimal cumulativeExternalCashFlow() { return cumulativeExternalCashFlow; }
 
-    public BigDecimal multiplier() { return multiplier; }
+    /** This instrument's reference data (D1). */
+    public InstrumentSpec instrument() { return instrument; }
+
+    /** Shorthand for {@code instrument().multiplier()}. */
+    public BigDecimal multiplier() { return instrument.multiplier(); }
+
+    /** Shorthand for {@code instrument().currency()}. */
+    public String currency() { return instrument.currency(); }
 
     /** The reporting baseline, excluded from every PnL figure reported here. */
     public BigDecimal openingEquity() { return openingEquity; }
@@ -435,7 +457,7 @@ public final class PositionTracker {
         // is precisely the case that cannot be assumed. The old PosPnLTracker computed it this way
         // too (`_unRealizedPnl = mark * sgndPos` then `.minus(posVwap)`), and an earlier draft of
         // this class regressed from it.
-        return signedPosition.multiply(mark).subtract(signedNotional).multiply(multiplier);
+        return signedPosition.multiply(mark).subtract(signedNotional).multiply(instrument.multiplier());
     }
 
     /**
@@ -455,7 +477,7 @@ public final class PositionTracker {
             return BigDecimal.ZERO;
         }
         requireFinitePrice(mark, "mark");
-        return signedPosition.multiply(mark).multiply(multiplier);
+        return signedPosition.multiply(mark).multiply(instrument.multiplier());
     }
 
     /** {@code cash + positionValue(mark)}. */
@@ -541,14 +563,32 @@ public final class PositionTracker {
         return position;
     }
 
-    /** Quantities must be whole, because the wire format declares them {@code int64}. */
-    private static BigDecimal requireIntegral(BigDecimal v, String what) {
-        if (v.stripTrailingZeros().scale() > 0) {
+    /**
+     * A quantity may be no finer than the instrument permits (D1).
+     *
+     * <p>Honours {@link InstrumentSpec#quantityScale()} rather than hardcoding whole numbers, so
+     * the field is real rather than decorative. {@code InstrumentSpec} separately refuses a scale
+     * the wire format cannot carry, which is what keeps the kernel from reaching a state its own
+     * schema cannot express.
+     */
+    private static BigDecimal requireQuantityScale(BigDecimal v, String what,
+                                                   InstrumentSpec instrument) {
+        int scale = Math.max(v.stripTrailingZeros().scale(), 0);
+        if (scale > instrument.quantityScale()) {
             throw new IllegalArgumentException(
-                    what + " must be a whole number: " + v + ". The generated Position datum "
-                    + "declares signedPosition as int64, so a fractional position cannot be "
-                    + "published; relaxing this requires relaxing the schema too (D1).");
+                    what + " has " + scale + " decimal place(s), but " + instrument.instrumentId()
+                    + " permits " + instrument.quantityScale() + ": " + v.toPlainString());
         }
         return v;
+    }
+
+    private void requireSameCurrency(String currency, String what) {
+        Objects.requireNonNull(currency, "currency");
+        if (!instrument.currency().equalsIgnoreCase(currency)) {
+            throw new IllegalArgumentException(
+                    what + " is in " + currency + " but " + instrument.instrumentId()
+                    + " is accounted in " + instrument.currency()
+                    + "; converting is a deliberate cash-flow event, not a side effect.");
+        }
     }
 }

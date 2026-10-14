@@ -536,7 +536,7 @@ has a written answer, because each one reaches into both the schemas and the ari
 
 | # | Decision | Why it blocks |
 |---|---|---|
-| D1 | **Instrument and quantity model**, including multiplier placement (instrument metadata vs folded into price vs explicit on the event) and quantity representation (integral, fractional, corporate-action remainders). | Changes field types and the kernel's arithmetic; retrofitting means a schema redesign. |
+| ~~D1~~ | **DECIDED.** `InstrumentSpec` beside the events; quantity scale honoured by the kernel but capped at what the wire format carries; currency on the spec alone, enforced. No spec version in v1, which leaves D4's versioning item unmet by design. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
 | D2 | **Numerical policy**: calculation precision, division rounding (decimal division can recur, so deferring presentation rounding does not define it), settlement rounding, and persisted scale against `StorageMapping`'s `DECIMAL(38,12)` default. | Determines whether persistence round trips silently alter or outright reject values. |
 | D3 | **Reconciliation equations**: gross trading PnL, fees, external cash flows and net PnL as separate quantities over a shared opening baseline. | `pnl1 == pnl2` is not a valid invariant; without the equations there is nothing to assert. |
 | D4 | **Checkpoint contents, replay boundary and duplicate-execution handling**: the accounting identity, execution and fee identities for deduplication, the exact input boundary a checkpoint includes, and where replay resumes. Timestamps alone cannot identify the boundary: several fills can share one. | Recovery correctness; also fixes which fields the state schema must carry. |
