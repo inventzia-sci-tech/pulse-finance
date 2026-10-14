@@ -77,80 +77,74 @@ dropping the wire-scale ceiling, the currency check, or the quantity-scale check
 
 ## D2. Numerical policy
 
-This is the decision the kernel is currently *refusing* rather than answering, and that refusal is a
-placeholder.
-
-**Recommendation, in four parts.**
+**DECIDED and implemented.**
 
 | | Policy |
 |---|---|
-| **Additive arithmetic** | Exact `BigDecimal`, no rounding, ever. Cash, notionals, fees, cash flows and realized PnL accumulate exactly. |
-| **Division** | Scale **12**, `HALF_EVEN`. Exactly two things divide: the *reported* VWAP, and `costRemoved` on a **partial** reduce. Neither feeds an accounting total except through the cancelling pair above. |
-| **Persisted scale** | **12**, matching `StorageMapping`'s `DECIMAL(38,12)` default, so a round trip neither widens nor rejects. |
-| **Presentation / settlement** | Per-currency minor units (2 for USD), applied **only** at reporting or settlement, never fed back into state. |
+| **Additive arithmetic** | Exact `BigDecimal`, no rounding, ever. |
+| **Division** | Scale **12**, `HALF_EVEN`. Exactly two things divide: the *reported* VWAP, and `costRemoved` on a **partial** reduce. A close or a reversal is exact. |
+| **Persisted scale** | **12**, matching `StorageMapping`'s `DECIMAL(38,12)`, so a round trip neither widens nor rejects. |
+| **Presentation / settlement** | **None, by decision.** Out of scope for v1; see below. |
+| **Money representation** | Bare `BigDecimal`, with the currency owned by `InstrumentSpec` (D1). |
 
-**Why 12.** It is already the persisted scale, so choosing anything else guarantees a mismatch
-between what is calculated and what survives a round trip. Twelve digits is far finer than any
-instrument's tick and coarse enough that `DECIMAL(38,12)` leaves 26 integer digits, more than any
-realistic notional.
+12 is the persisted scale, so choosing any other calculation scale would guarantee a mismatch
+between what is computed and what survives a round trip.
 
-**The important structural point: a rounded VWAP must not contaminate PnL.** Realized PnL is
-currently computed as `closedQty × (price − vwapBefore) × multiplier`, which reads a *divided* value
-back into an accumulating total. With an inexact VWAP that rounding enters PnL permanently and
-compounds across reduces. The fix is to keep the signed notional as the single source of truth (which the kernel
-already does) and compute the cost removed on a reduce from the notional directly:
+### Accounting figures never read a divided value
+
+Realized and unrealized PnL both derive from the signed notional:
 
 ```
-exposure        = |positionBefore|
-costRemoved     = notionalBefore × closedQty / exposure      (one division, at scale 12)
-signedClosedQty = closedQty × sign(closing trade)            (−1 for a sell, +1 for a buy)
-
-realized        = ( −signedClosedQty × price − costRemoved ) × multiplier
+costRemoved     = notionalBefore x closedQty / exposure      (the only accounting division)
+realized        = ( -signedClosedQty x price - costRemoved ) x multiplier
+notionalAfter   = notionalBefore - costRemoved
+unrealized      = ( signedPosition x mark - signedNotional ) x multiplier
 ```
 
-**The multiplier scales the whole bracket.** The signed notional is stored *unmultiplied*, so
-multiplying only the proceeds adds two different units together. With CL's multiplier of 1000 that
-error turns a realized **60,000 into 1,558,500**: it is not a rounding difference, it is nonsense.
-Two earlier drafts of this spec were wrong here: the first had the sign inverted (−120 instead of
-+120 on a short close), the second multiplied only the proceeds. The form above is verified against
-the VWAP form on long reduce, long close, short reduce, short close, reversal and a negative price,
-at multiplier 1 and 1000.
+**The rule that keeps the identity exact**: any new division must either be exact or be paired so
+its rounding cancels. `costRemoved` rounds, and the identity survives only because the same rounded
+quantity appears negated in `realized` and in `notionalAfter`. That is a property of how the reduce
+is written, not luck. A future division added without a cancelling counterpart will start the
+residual drifting and the failing assertion will not explain why, so the rule is also recorded in
+`PositionTracker`'s own source.
 
-The double negation is not decoration: `notionalBefore` and `costRemoved` are *signed* (negative for
-a short), and the closing trade's cash flow has the opposite sign to the position it closes.
+Verified by `recurring-vwap-partial-reduce`, where `1.666666666667 + (-2.666666666667)` is exactly
+`-1.000000000000`, and by the residual being asserted zero at all 25 fixture checkpoints.
 
-For a close or a reversal `closedQty == exposure`, so `costRemoved == notionalBefore` **exactly** and
-no division happens at all, which is most of the cases that matter. Only a partial reduce divides.
+### Money stays a bare decimal
 
-**The remaining notional is updated by subtracting the allocated cost**, not by re-deriving it from
-a VWAP:
+A `Money` value type was considered and declined. The tracker accounts in exactly one currency,
+taken from `InstrumentSpec`, so every amount it holds is unambiguous without carrying a tag, and the
+currency-checked overloads already reject a mismatch at the boundary. A multi-currency portfolio
+layer may need one later; the accounting kernel does not.
 
-```
-notionalAfter = notionalBefore − costRemoved
-```
+Worth stating because the name is loaded: this is **not** a revival of the legacy `Money`. That type
+routed every read and clone through `float`, losing 2.88 on a single clone of `123456789.12`, which
+is a large part of why this port exists.
 
-This is what makes the identity exact even when `costRemoved` rounds: the same rounded quantity
-appears in `realized` (negated) and in `notionalAfter`, and the two cancel in the identity. Deriving
-`notionalAfter = positionAfter × vwapBefore` would reintroduce the divided VWAP and break that
-cancellation. Verified on `recurring-vwap-partial-reduce`, where
-`1.666666666667 + (−2.666666666667) = −1.000000000000` exactly.
+### Presentation and settlement rounding: out of scope, not assumed
 
-**Implemented.** The kernel previously divided exactly and threw on a non-terminating quotient,
-which made the missing policy visible but was not shippable: an ordinary book (1 @ 100, 2 @ 100.50)
-could not report its own VWAP. It now exposes `CALCULATION_SCALE = 12` /
-`CALCULATION_ROUNDING = HALF_EVEN`, divides the reported VWAP at that scale, publishes
-`signedNotional()` as the accounting source of truth, and computes both realized and unrealized PnL
-from the notional. The two tests that asserted the old exact-or-throw behaviour were retargeted
-rather than deleted.
+The kernel reports full calculation precision and rounds nothing. Deliberately unimplemented, and
+recorded here so the gap is a decision rather than an oversight:
 
-**What pins it (now in place).** `recurring-vwap-partial-reduce` and `multiplied-contract-cl` are
-fixtures, consumed by both test suites: 13 cases / 25 checkpoints, with `signedNotional` asserted
-wherever a case exercises rounding, and the reconciliation residual asserted exactly zero at every
-checkpoint. Unit tests cover the reported VWAP's rounded value, the multiplier scaling realized and
-unrealized together, and the int64 range.
+- per-currency minor units (USD 2, JPY 0);
+- settlement rounding, and whether it differs from presentation rounding;
+- who applies it, and at which boundary.
 
-**Still owed**: a persistence round trip asserting values are unaltered at scale 12 (needs the SQL
-path), and a long reduce sequence asserting the residual does not drift over many roundings.
+It belongs to a reporting or settlement layer that does not yet exist, and guessing its requirements
+now would bake in an assumption nobody has tested. **Nothing silently assumes two decimal places.**
+A caller needing cents rounds at its own boundary and must not feed the rounded value back into
+state.
+
+### The persisted ceiling is recorded, not enforced
+
+`DECIMAL(38,12)` leaves **26 integer digits**, so a value above roughly `1e26` would be computable
+here and not storable. **No runtime guard**, by decision: a 205 billion notional uses 12 integer
+digits and no real book approaches the limit, so the check would be dead code to maintain and test.
+
+This is a deliberate asymmetry with D1, where the `int64` quantity ceiling *is* guarded, and the
+reason is reachability rather than principle. It is noted in `PositionTracker`'s source so a future
+reader meets it as a known limit instead of discovering it through a rejected row.
 
 ---
 

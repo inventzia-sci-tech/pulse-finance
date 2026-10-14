@@ -74,6 +74,32 @@ public final class PositionTracker {
     public static final int CALCULATION_SCALE = 12;
     public static final RoundingMode CALCULATION_ROUNDING = RoundingMode.HALF_EVEN;
 
+    /*
+     * D2, the two standing rules behind the scale above.
+     *
+     * 1. ANY NEW DIVISION MUST EITHER BE EXACT OR CANCEL.
+     *    Addition here is exact, so rounding can only enter through a division. Exactly two
+     *    exist: the reported VWAP, which no accounting figure is derived from, and costRemoved on
+     *    a partial reduce. The second rounds, and the identity stays exact only because the same
+     *    rounded quantity appears negated in `realized` and in the remaining notional, so the two
+     *    cancel. That is a property of how the reduce is written, not an accident: a future
+     *    division added without a cancelling counterpart will start the reconciliation residual
+     *    drifting, and the failing assertion will not say why. Hence this note.
+     *
+     * 2. NO PRESENTATION ROUNDING HAPPENS HERE, BY DECISION.
+     *    Every figure this class reports carries full calculation precision. Per-currency minor
+     *    units and settlement rounding are deliberately out of scope for the first release and
+     *    belong to a reporting or settlement layer that does not exist yet; see
+     *    docs/spec-accounting-decisions.md. A caller that needs cents must round at its own
+     *    boundary and must not feed the rounded value back into state.
+     *
+     * Known and deliberately unchecked: StorageMapping persists a decimal as DECIMAL(38,12),
+     * which leaves 26 integer digits, so a value above roughly 1e26 would be computable here and
+     * not storable. No runtime guard exists, because a 205 billion notional uses 12 integer
+     * digits and no real book approaches the limit. Unlike the int64 quantity ceiling, which IS
+     * guarded, this one is recorded rather than enforced.
+     */
+
     private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
     private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
 
