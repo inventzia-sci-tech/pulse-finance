@@ -98,15 +98,21 @@ class PositionTrackerFixtureTest {
         for (JsonNode s : kase.get("steps")) {
             JsonNode event = s.get("event");
             String kind = event.get("kind").asText();
+            // Every mutation needs an id (D4). A case that cares about deduplication declares
+            // one; otherwise a deterministic per-step id stands in, so the fixtures exercise the
+            // normal path rather than a no-id mode that no longer exists.
+            String eventId = event.has("executionId")
+                    ? event.get("executionId").asText()
+                    : kase.get("name").asText() + "#" + step;
             switch (kind) {
                 case "trade" -> t.applyTrade(
                         Side.valueOf(event.get("side").asText()),
                         dec(event.get("qty")),
                         dec(event.get("price")),
                         event.has("fee") ? dec(event.get("fee")) : BigDecimal.ZERO,
-                        event.has("executionId") ? event.get("executionId").asText() : null);
-                case "fee"      -> t.applyFee(dec(event.get("amount")));
-                case "cashflow" -> t.applyExternalCashFlow(dec(event.get("amount")));
+                        eventId);
+                case "fee"      -> t.applyFee(dec(event.get("amount")), eventId);
+                case "cashflow" -> t.applyExternalCashFlow(dec(event.get("amount")), eventId);
                 case "mark"     -> { /* a mark changes no state; it only re-prices */ }
                 default -> throw new IllegalStateException("unknown fixture event kind: " + kind);
             }
@@ -168,8 +174,8 @@ class PositionTrackerFixtureTest {
         // 301 / 3 recurs. Under D2 that is a defined value at CALCULATION_SCALE, not an error -
         // an earlier version threw here, which made an ordinary book unable to report its own VWAP.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyTrade(Side.BUY, new BigDecimal("1"), new BigDecimal("100.00"));
-        t.applyTrade(Side.BUY, new BigDecimal("2"), new BigDecimal("100.50"));
+        t.applyTrade(Side.BUY, new BigDecimal("1"), new BigDecimal("100.00"), "ev1");
+        t.applyTrade(Side.BUY, new BigDecimal("2"), new BigDecimal("100.50"), "ev2");
 
         assertThat(t.signedPosition()).isEqualByComparingTo(new BigDecimal("3"));
         assertThat(t.signedNotional()).as("the notional stays exact")
@@ -190,7 +196,7 @@ class PositionTrackerFixtureTest {
 
         // And across a partial reduce, where costRemoved itself rounds, the rounding in realized
         // must cancel against the rounding in the remaining notional.
-        t.applyTrade(Side.SELL, new BigDecimal("1"), new BigDecimal("102"));
+        t.applyTrade(Side.SELL, new BigDecimal("1"), new BigDecimal("102"), "ev3");
         assertThat(t.reconciliationDiscrepancy(new BigDecimal("99")))
                 .as("still exact after a reduce with an inexact allocated cost")
                 .isEqualByComparingTo(BigDecimal.ZERO);
@@ -202,16 +208,16 @@ class PositionTrackerFixtureTest {
         // passes every per-trade check and still leaves 9223372036854775808, which
         // Position.signedPosition (int64) cannot carry.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyTrade(Side.BUY, new BigDecimal(Long.MAX_VALUE), BigDecimal.ONE);
+        t.applyTrade(Side.BUY, new BigDecimal(Long.MAX_VALUE), BigDecimal.ONE, "ev4");
         assertThat(t.signedPosition()).isEqualByComparingTo(new BigDecimal(Long.MAX_VALUE));
 
-        assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ONE))
+        assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ONE, "ev5"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("does not fit int64");
 
         // A short may reach Long.MIN_VALUE, which IS publishable - the range is asymmetric.
         PositionTracker u = PositionTracker.startingFlat(CASH);
-        u.applyTrade(Side.SELL, new BigDecimal(Long.MIN_VALUE).negate(), BigDecimal.ONE);
+        u.applyTrade(Side.SELL, new BigDecimal(Long.MIN_VALUE).negate(), BigDecimal.ONE, "ev6");
         assertThat(u.signedPosition()).isEqualByComparingTo(new BigDecimal(Long.MIN_VALUE));
 
         // Opening and restoring are validated too, not just trading.
@@ -228,7 +234,7 @@ class PositionTrackerFixtureTest {
         // draft multiplied the proceeds but not the removed cost, turning 60,000 into 1,558,500.
         InstrumentSpec cl = InstrumentSpec.contract("CL", new BigDecimal("1000"), "USD");
         PositionTracker t = PositionTracker.startingFlat(cl);
-        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"), "ev7");
 
         assertThat(t.cash()).as("100 * 50 * 1000")
                 .isEqualByComparingTo(new BigDecimal("-5000000"));
@@ -238,7 +244,7 @@ class PositionTrackerFixtureTest {
                 .as("( 100*52 - 5000 ) * 1000")
                 .isEqualByComparingTo(new BigDecimal("200000"));
 
-        t.applyTrade(Side.SELL, new BigDecimal("30"), new BigDecimal("52"));
+        t.applyTrade(Side.SELL, new BigDecimal("30"), new BigDecimal("52"), "ev8");
         assertThat(t.grossRealizedPnl()).as("30 * 2 * 1000, not 1,558,500")
                 .isEqualByComparingTo(new BigDecimal("60000"));
         assertThat(t.reconciliationDiscrepancy(new BigDecimal("52")))
@@ -249,8 +255,8 @@ class PositionTrackerFixtureTest {
     void aFlatPositionHasNoVwap() {
         PositionTracker t = PositionTracker.startingFlat(CASH);
         assertThat(t.vwap()).isEmpty();
-        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("5"));
-        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("6"));
+        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("5"), "ev9");
+        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("6"), "ev10");
         assertThat(t.vwap()).as("flat again: no average price exists").isEmpty();
         assertThat(t.unrealizedPnl(new BigDecimal("99")))
                 .usingComparator(BigDecimal::compareTo).isEqualTo(BigDecimal.ZERO);
@@ -278,8 +284,8 @@ class PositionTrackerFixtureTest {
         // Guards the decomposition itself: if a refactor merged REVERSE into CLOSE+OPEN silently,
         // the arithmetic might still pass while the case analysis became untestable.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"));
-        TradeOutcome o = t.applyTrade(Side.SELL, new BigDecimal("150"), new BigDecimal("55"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"), "ev11");
+        TradeOutcome o = t.applyTrade(Side.SELL, new BigDecimal("150"), new BigDecimal("55"), "ev12");
 
         assertThat(o.kind()).isEqualTo(TradeOutcome.Kind.REVERSE);
         assertThat(o.isReversal()).isTrue();
@@ -296,14 +302,20 @@ class PositionTrackerFixtureTest {
     @Test
     void refusesNonPositiveQuantitiesAndNegativeFeesButNotNonPositivePrices() {
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ZERO, BigDecimal.ONE))
+        assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ZERO, BigDecimal.ONE, "ev13"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("quantity");
+        // A valid id, so the fee error is what surfaces rather than the missing-id error.
         assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ONE,
-                new BigDecimal("-1"), null))
+                new BigDecimal("-1"), "neg-fee"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("fee");
+
+        // And an event with no id is refused outright (D4).
+        assertThatThrownBy(() -> t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ONE, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("needs an event id");
         // A price of zero is NOT an error. Guarding price <= 0 is the old implementation's
         // mistake, unsuitable for the very instrument in our sample data.
-        t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ZERO);
+        t.applyTrade(Side.BUY, BigDecimal.ONE, BigDecimal.ZERO, "ev14");
         assertThat(t.signedPosition()).usingComparator(BigDecimal::compareTo)
                 .isEqualTo(BigDecimal.ONE);
     }
@@ -320,7 +332,7 @@ class PositionTrackerFixtureTest {
         // same: an earlier version moved cash, charged the fee and recorded the execution id
         // before the failing step, leaving state that then looked like a duplicate on retry.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyTrade(Side.BUY, new BigDecimal(Long.MAX_VALUE), new BigDecimal("100"));
+        t.applyTrade(Side.BUY, new BigDecimal(Long.MAX_VALUE), new BigDecimal("100"), "ev15");
 
         BigDecimal cashBefore = t.cash();
         BigDecimal positionBefore = t.signedPosition();
@@ -346,7 +358,7 @@ class PositionTrackerFixtureTest {
 
         // ...and once the cause is gone - here by selling first, so the buy fits again - the same
         // id applies normally, exactly once.
-        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("102"));
+        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("102"), "ev16");
         assertThat(t.applyTrade(Side.BUY, BigDecimal.ONE, new BigDecimal("102"),
                         BigDecimal.ONE, "E-1").kind())
                 .isEqualTo(TradeOutcome.Kind.ADD);
@@ -360,7 +372,7 @@ class PositionTrackerFixtureTest {
         // Valuing nothing must not require a usable market price. The fixture
         // external-cash-flow-no-trades carries mark 0.00 for exactly this reason.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyExternalCashFlow(new BigDecimal("10000.00"));
+        t.applyExternalCashFlow(new BigDecimal("10000.00"), "ev23");
 
         assertThat(t.unrealizedPnl(BigDecimal.ZERO)).isEqualByComparingTo(BigDecimal.ZERO);
         assertThat(t.positionValue(BigDecimal.ZERO)).isEqualByComparingTo(BigDecimal.ZERO);
@@ -375,13 +387,13 @@ class PositionTrackerFixtureTest {
         // CL settled negative in April 2020. The old price <= 0 guard was named in the
         // transition review as unsuitable for the instrument in our own sample data.
         PositionTracker t = PositionTracker.startingFlat(CASH);
-        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("-37.63"));
+        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("-37.63"), "ev17");
 
         assertThat(t.signedPosition()).isEqualByComparingTo(new BigDecimal("10"));
         assertThat(t.cash()).as("a buyer at a negative price is paid to take delivery")
                 .isEqualByComparingTo(new BigDecimal("376.30"));
 
-        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("10.00"));
+        t.applyTrade(Side.SELL, new BigDecimal("10"), new BigDecimal("10.00"), "ev18");
         assertThat(t.grossRealizedPnl()).isEqualByComparingTo(new BigDecimal("476.30"));
         assertThat(t.reconciliationDiscrepancy(new BigDecimal("10.00")))
                 .isEqualByComparingTo(BigDecimal.ZERO);
@@ -395,7 +407,7 @@ class PositionTrackerFixtureTest {
         // The rule now comes from the instrument's quantityScale rather than being hardcoded,
         // so the message names the instrument and the scale it permits.
         assertThatThrownBy(() -> t.applyTrade(Side.BUY, new BigDecimal("1.5"),
-                        new BigDecimal("100")))
+                        new BigDecimal("100"), "ev19"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("decimal place")
                 .hasMessageContaining("permits 0");
@@ -403,7 +415,7 @@ class PositionTrackerFixtureTest {
         assertThat(t.cash()).isEqualByComparingTo(BigDecimal.ZERO);
 
         // A trailing zero is not fractional: 10.00 is a whole number of units.
-        t.applyTrade(Side.BUY, new BigDecimal("10.00"), new BigDecimal("5"));
+        t.applyTrade(Side.BUY, new BigDecimal("10.00"), new BigDecimal("5"), "ev20");
         assertThat(t.signedPosition()).isEqualByComparingTo(new BigDecimal("10"));
     }
 
@@ -440,7 +452,7 @@ class PositionTrackerFixtureTest {
                 new BigDecimal("2.50"), "E-1");
         original.applyTrade(Side.SELL, new BigDecimal("4"), new BigDecimal("55"),
                 BigDecimal.ZERO, "E-2");
-        original.applyExternalCashFlow(new BigDecimal("1000"));
+        original.applyExternalCashFlow(new BigDecimal("1000"), "ev24");
 
         PositionTracker restored = PositionTracker.restore(original.snapshot());
 

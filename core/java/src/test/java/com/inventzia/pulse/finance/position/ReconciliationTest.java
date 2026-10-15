@@ -25,7 +25,7 @@ class ReconciliationTest {
 
     private static PositionTracker withPosition() {
         PositionTracker t = PositionTracker.startingFlat(ACME);
-        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"), "ev1");
         return t;
     }
 
@@ -36,8 +36,8 @@ class ReconciliationTest {
         // both netPnl and unrealized carry signedPosition * m * multiplier with opposite signs,
         // so m cancels. Pinned here because assertReconciled() relies on it.
         PositionTracker t = withPosition();
-        t.applyFee(new BigDecimal("2.50"));
-        t.applyExternalCashFlow(new BigDecimal("1000"));
+        t.applyFee(new BigDecimal("2.50"), "ev6");
+        t.applyExternalCashFlow(new BigDecimal("1000"), "ev7");
 
         for (String mark : new String[]{"0", "50", "1234.5678", "-37.63"}) {
             assertThat(t.reconciliationDiscrepancy(new BigDecimal(mark)))
@@ -54,7 +54,7 @@ class ReconciliationTest {
         BigDecimal before = t.unrealizedPnl(new BigDecimal("50"));
         BigDecimal netBefore = t.netPnl(new BigDecimal("50"));
 
-        t.applyBasisAdjustment(new BigDecimal("1000"));
+        t.applyBasisAdjustment(new BigDecimal("1000"), "ev8");
 
         assertThat(t.signedNotional()).as("basis left the position")
                 .isEqualByComparingTo(new BigDecimal("4000"));
@@ -72,7 +72,7 @@ class ReconciliationTest {
     @Test
     void basisCanTransferIn() {
         PositionTracker t = withPosition();
-        t.applyBasisAdjustment(new BigDecimal("-500"));
+        t.applyBasisAdjustment(new BigDecimal("-500"), "ev9");
         assertThat(t.signedNotional()).isEqualByComparingTo(new BigDecimal("5500"));
         assertThat(t.cumulativeAdjustment()).isEqualByComparingTo(new BigDecimal("-500"));
         assertThat(t.reconciliationDiscrepancy(new BigDecimal("50")))
@@ -82,7 +82,7 @@ class ReconciliationTest {
     @Test
     void aTransferThatWouldInvertTheBasisIsRefused() {
         PositionTracker t = withPosition();            // long 100, notional 5000
-        assertThatThrownBy(() -> t.applyBasisAdjustment(new BigDecimal("6000")))
+        assertThatThrownBy(() -> t.applyBasisAdjustment(new BigDecimal("6000"), "ev10"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("opposite sign");
         assertThat(t.signedNotional()).as("a refused transfer changes nothing")
@@ -94,7 +94,7 @@ class ReconciliationTest {
         // Without it a restored tracker would fail the identity by exactly the transferred amount,
         // which is the failure mode the term exists to prevent.
         PositionTracker original = withPosition();
-        original.applyBasisAdjustment(new BigDecimal("1000"));
+        original.applyBasisAdjustment(new BigDecimal("1000"), "ev11");
 
         PositionTracker restored = PositionTracker.restore(original.snapshot());
 
@@ -130,13 +130,13 @@ class ReconciliationTest {
         // The runtime check runs after each apply*, so reaching the end of this sequence without
         // an IllegalStateException is itself the assertion.
         PositionTracker t = PositionTracker.startingFlat(ACME);
-        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("50"), "ev2");
         t.applyFee(new BigDecimal("2.50"), "USD");
-        t.applyTrade(Side.SELL, new BigDecimal("30"), new BigDecimal("52"));
+        t.applyTrade(Side.SELL, new BigDecimal("30"), new BigDecimal("52"), "ev3");
         t.applyExternalCashFlow(new BigDecimal("-250"), "USD");
-        t.applyBasisAdjustment(new BigDecimal("700"));
-        t.applyTrade(Side.SELL, new BigDecimal("150"), new BigDecimal("51"));   // reversal
-        t.applyTrade(Side.BUY, new BigDecimal("1"), new BigDecimal("100.50"));  // recurring vwap
+        t.applyBasisAdjustment(new BigDecimal("700"), "ev12");
+        t.applyTrade(Side.SELL, new BigDecimal("150"), new BigDecimal("51"), "ev4");   // reversal
+        t.applyTrade(Side.BUY, new BigDecimal("1"), new BigDecimal("100.50"), "ev5");  // recurring vwap
 
         assertThat(t.reconciliationDiscrepancy(new BigDecimal("49.5")))
                 .isEqualByComparingTo(BigDecimal.ZERO);

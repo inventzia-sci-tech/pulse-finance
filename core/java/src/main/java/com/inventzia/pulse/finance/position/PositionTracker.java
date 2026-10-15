@@ -141,8 +141,19 @@ public final class PositionTracker {
      */
     private BigDecimal cumulativeAdjustment;
 
-    /** Execution ids already applied, for D4 duplicate rejection. */
-    private final Set<String> appliedExecutionIds;
+    /**
+     * Ids of every event already applied, for D4 duplicate rejection.
+     *
+     * <p>One set across all four inputs, not one per kind. Before this, only a trade carried an
+     * id, so on replay a trade deduplicated correctly while the fee beside it double-charged, and
+     * a replayed dividend or spin-off applied twice. Worse, double-applying a fee leaves the books
+     * internally consistent, so {@link #assertReconciled} would not catch it: the numbers are
+     * simply wrong.
+     *
+     * <p>Ids must therefore be unique across kinds. A venue execution id and a fee id are
+     * naturally distinct; a caller minting its own should namespace them.
+     */
+    private final Set<String> appliedEventIds;
 
     private PositionTracker(InstrumentSpec instrument, BigDecimal openingEquity,
                             BigDecimal openingUnrealizedPnl, BigDecimal signedPosition,
@@ -150,7 +161,7 @@ public final class PositionTracker {
                             BigDecimal grossRealizedPnl, BigDecimal cumulativeFees,
                             BigDecimal cumulativeExternalCashFlow,
                             BigDecimal cumulativeAdjustment,
-                            Set<String> appliedExecutionIds) {
+                            Set<String> appliedEventIds) {
         this.instrument = instrument;
         this.openingEquity = openingEquity;
         this.openingUnrealizedPnl = openingUnrealizedPnl;
@@ -161,7 +172,7 @@ public final class PositionTracker {
         this.cumulativeFees = cumulativeFees;
         this.cumulativeExternalCashFlow = cumulativeExternalCashFlow;
         this.cumulativeAdjustment = cumulativeAdjustment;
-        this.appliedExecutionIds = new LinkedHashSet<>(appliedExecutionIds);
+        this.appliedEventIds = new LinkedHashSet<>(appliedEventIds);
     }
 
     // ------------------------------------------------------------------
@@ -238,23 +249,24 @@ public final class PositionTracker {
         return new PositionTracker(s.instrument(), s.openingEquity(), s.openingUnrealizedPnl(),
                 s.signedPosition(), s.signedNotional(), s.cash(), s.grossRealizedPnl(),
                 s.cumulativeFees(), s.cumulativeExternalCashFlow(), s.cumulativeAdjustment(),
-                s.appliedExecutionIds());
+                s.appliedEventIds());
     }
 
     /** This tracker's complete state, for persistence or a later {@link #restore}. */
     public PositionSnapshot snapshot() {
         return new PositionSnapshot(cash, signedPosition, signedNotional, grossRealizedPnl,
                 cumulativeFees, cumulativeExternalCashFlow, cumulativeAdjustment, openingEquity,
-                openingUnrealizedPnl, instrument, appliedExecutionIds);
+                openingUnrealizedPnl, instrument, appliedEventIds);
     }
 
     // ------------------------------------------------------------------
     // Inputs
     // ------------------------------------------------------------------
 
-    /** Apply a trade, with no fee and no execution id. */
-    public TradeOutcome applyTrade(Side side, BigDecimal quantity, BigDecimal price) {
-        return applyTrade(side, quantity, price, BigDecimal.ZERO, null);
+    /** Apply a trade with no fee. */
+    public TradeOutcome applyTrade(Side side, BigDecimal quantity, BigDecimal price,
+                                   String eventId) {
+        return applyTrade(side, quantity, price, BigDecimal.ZERO, eventId);
     }
 
     /**
@@ -269,13 +281,16 @@ public final class PositionTracker {
      * design (D3), and conflating them is what made the old pair of PnL figures impossible to
      * reconcile.
      *
-     * @param executionId the venue's execution identifier, or {@code null} if none. When non-null
-     *                    and already seen the trade is ignored and
-     *                    {@link TradeOutcome.Kind#IGNORED_DUPLICATE} returned (D4).
+     * @param eventId the venue's execution identifier. <b>Required</b> (D4): an event that cannot
+     *                be deduplicated is a recovery hazard that only surfaces after a restart, so
+     *                it is refused here where the gap can be fixed rather than left to make every
+     *                future replay unsound. Already seen means the trade is ignored and
+     *                {@link TradeOutcome.Kind#IGNORED_DUPLICATE} returned.
      */
     public TradeOutcome applyTrade(Side side, BigDecimal quantity, BigDecimal price,
-                                   BigDecimal fee, String executionId) {
+                                   BigDecimal fee, String eventId) {
         Objects.requireNonNull(side, "side");
+        requireEventId(eventId, "trade");
         requirePositive(quantity, "quantity");
         requireQuantityScale(quantity, "quantity", instrument);
         requireFinitePrice(price, "price");
@@ -284,7 +299,7 @@ public final class PositionTracker {
             throw new IllegalArgumentException("fee must not be negative: " + fee);
         }
 
-        if (executionId != null && appliedExecutionIds.contains(executionId)) {
+        if (appliedEventIds.contains(eventId)) {
             return ignoredDuplicate();
         }
 
@@ -380,9 +395,7 @@ public final class PositionTracker {
         signedPosition = nextPosition;
         signedNotional = nextNotional;
         grossRealizedPnl = nextGross;
-        if (executionId != null) {
-            appliedExecutionIds.add(executionId);      // last: only an applied trade is recorded
-        }
+        appliedEventIds.add(eventId);              // last: only an applied trade is recorded
         assertReconciled("applyTrade");
         return outcome;
     }
@@ -404,8 +417,12 @@ public final class PositionTracker {
      * @throws IllegalArgumentException if the transfer would leave basis of the opposite sign to
      *                                  the position holding it
      */
-    public void applyBasisAdjustment(BigDecimal notionalRemoved) {
+    public boolean applyBasisAdjustment(BigDecimal notionalRemoved, String eventId) {
         Objects.requireNonNull(notionalRemoved, "notionalRemoved");
+        requireEventId(eventId, "basis adjustment");
+        if (appliedEventIds.contains(eventId)) {
+            return false;
+        }
         BigDecimal next = signedNotional.subtract(notionalRemoved);
         if (signedPosition.signum() != 0 && next.signum() != 0
                 && next.signum() != signedPosition.signum()) {
@@ -416,15 +433,28 @@ public final class PositionTracker {
         }
         signedNotional = next;
         cumulativeAdjustment = cumulativeAdjustment.add(notionalRemoved);
+        appliedEventIds.add(eventId);
         assertReconciled("applyBasisAdjustment");
+        return true;
     }
 
-    /** A standalone fee in the instrument's own currency. */
-    public void applyFee(BigDecimal fee) {
+    /**
+     * A standalone fee in the instrument's own currency.
+     *
+     * @return {@code true} if applied, {@code false} if {@code eventId} was already seen. Reported
+     *         rather than silently ignored, so a caller can tell a redelivery from a new charge.
+     */
+    public boolean applyFee(BigDecimal fee, String eventId) {
         requirePositive(fee, "fee");
+        requireEventId(eventId, "fee");
+        if (appliedEventIds.contains(eventId)) {
+            return false;
+        }
         cash = cash.subtract(fee);
         cumulativeFees = cumulativeFees.add(fee);
+        appliedEventIds.add(eventId);
         assertReconciled("applyFee");
+        return true;
     }
 
     /**
@@ -434,10 +464,16 @@ public final class PositionTracker {
      * currency (D1), and adding unlike amounts silently is how a book comes to report a number
      * that means nothing. Converting is a deliberate operation that belongs to a cash-flow event,
      * not to a side effect of booking a fee.
+     *
+     * <p><b>Named rather than overloaded</b>, deliberately. With the event id now mandatory, an
+     * {@code applyFee(BigDecimal, String)} overload pair would be ambiguous between a currency and
+     * an id, and the compiler would silently pick one: a call meaning
+     * {@code applyFee(amount, "EUR")} resolved to the id form and booked the fee under event id
+     * "EUR" instead of rejecting the currency. A distinct name makes that impossible.
      */
-    public void applyFee(BigDecimal fee, String currency) {
+    public boolean applyFeeInCurrency(BigDecimal fee, String currency, String eventId) {
         requireSameCurrency(currency, "fee");
-        applyFee(fee);
+        return applyFee(fee, eventId);
     }
 
     /**
@@ -446,17 +482,24 @@ public final class PositionTracker {
      * <p>Tracked separately because it changes equity without producing trading PnL. Omitting the
      * term would report a 10,000 deposit as 10,000 of profit.
      */
-    public void applyExternalCashFlow(BigDecimal amount) {
+    public boolean applyExternalCashFlow(BigDecimal amount, String eventId) {
         Objects.requireNonNull(amount, "amount");
+        requireEventId(eventId, "cash flow");
+        if (appliedEventIds.contains(eventId)) {
+            return false;
+        }
         cash = cash.add(amount);
         cumulativeExternalCashFlow = cumulativeExternalCashFlow.add(amount);
+        appliedEventIds.add(eventId);
         assertReconciled("applyExternalCashFlow");
+        return true;
     }
 
     /** An external cash flow, with its currency stated; rejected unless it matches (D1). */
-    public void applyExternalCashFlow(BigDecimal amount, String currency) {
+    public boolean applyExternalCashFlowInCurrency(BigDecimal amount, String currency,
+                                                   String eventId) {
         requireSameCurrency(currency, "cash flow");
-        applyExternalCashFlow(amount);
+        return applyExternalCashFlow(amount, eventId);
     }
 
     // ------------------------------------------------------------------
@@ -632,9 +675,9 @@ public final class PositionTracker {
         }
     }
 
-    /** Whether this execution id has already been applied (D4). */
-    public boolean hasApplied(String executionId) {
-        return appliedExecutionIds.contains(executionId);
+    /** Whether this event id has already been applied (D4). */
+    public boolean hasApplied(String eventId) {
+        return appliedEventIds.contains(eventId);
     }
 
     // ------------------------------------------------------------------
@@ -698,6 +741,21 @@ public final class PositionTracker {
                     + " permits " + instrument.quantityScale() + ": " + v.toPlainString());
         }
         return v;
+    }
+
+    /**
+     * Every mutation needs an id, because one that cannot be deduplicated cannot survive a replay.
+     *
+     * <p>Refused at the boundary rather than accepted and discovered after a restart, when the
+     * double-applied event is indistinguishable from a genuine second one.
+     */
+    private static String requireEventId(String eventId, String what) {
+        if (eventId == null || eventId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "a " + what + " needs an event id: without one it cannot be deduplicated, so "
+                    + "a replay or a redelivery would apply it twice (D4).");
+        }
+        return eventId;
     }
 
     private void requireSameCurrency(String currency, String what) {

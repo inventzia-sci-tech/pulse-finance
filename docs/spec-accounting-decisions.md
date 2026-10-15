@@ -255,6 +255,66 @@ applied `(eventTime, sequence)` per subscribed topic; replay resumes strictly af
 
 **Still to add**: the per-topic `(eventTime, sequence)` boundary, and the triple identity.
 
+### D4a: identity and event ids. DECIDED and implemented
+
+**One applied-event id set, and an id is mandatory on every mutation.**
+
+Before this, of four mutating inputs exactly one could be deduplicated: `applyTrade` took an
+*optional* execution id, while `applyFee`, `applyExternalCashFlow` and `applyBasisAdjustment` had no
+id at all. On replay a trade deduplicated correctly while the fee beside it **double-charged**, and
+a replayed dividend or spin-off applied twice. The item-3 framing understated it: it is wider than
+fees, and worse than it looks, because double-applying a fee leaves the books **internally
+consistent**, so `assertReconciled` cannot catch it. The numbers are simply wrong.
+
+| Input | Signature |
+|---|---|
+| trade | `applyTrade(side, qty, price, eventId)` / `(..., fee, eventId)` |
+| fee | `applyFee(amount, eventId)`, `applyFeeInCurrency(amount, currency, eventId)` |
+| cash flow | `applyExternalCashFlow(amount, eventId)`, `applyExternalCashFlowInCurrency(...)` |
+| corporate action | `applyBasisAdjustment(notionalRemoved, eventId)` |
+
+**One set, not one per kind.** Four sets would mean four persistence problems instead of one, and a
+new input kind would mean a new set. The cost is that ids must be unique **across** kinds, which a
+venue execution id and a fee id naturally are; a caller minting its own should namespace them. The
+shared set is tested directly: an id reused for a different kind is still a duplicate.
+
+**Mandatory, not optional.** An event that cannot be deduplicated is a recovery hazard that only
+surfaces after a restart, when the double-applied event is indistinguishable from a genuine second
+one. Refused at the boundary instead, where the gap can be fixed.
+
+**Duplicates are reported, not swallowed.** The three non-trade inputs return `boolean`: `true`
+applied, `false` already seen. A caller can tell a redelivery from a new charge. A trade keeps
+reporting `TradeOutcome.Kind.IGNORED_DUPLICATE`.
+
+**A refused event does not claim its id**, so a corrected retry is not swallowed as a duplicate.
+Same property the trade-atomicity work established, now holding for every input.
+
+**An API hazard found while implementing this.** With the id mandatory, `applyFee(BigDecimal,
+String)` became ambiguous between a currency and an id, and the compiler silently chose: a call
+meaning `applyFee(amount, "EUR")` resolved to the id form and booked the fee under event id "EUR"
+instead of rejecting the currency. A test caught it. The currency-checked variants are therefore
+**named** (`applyFeeInCurrency`) rather than overloaded, so the mistake is not expressible.
+
+### D4a: the accounting identity
+
+**On the checkpoint, not the tracker.** `PositionTracker` stays a pure calculator with no notion of
+who owns it, which is what keeps it testable without an engine. The triple
+`(strategyId, portfolioId, instrumentId)` becomes the checkpoint's key, supplied by whatever owns
+the collection of trackers. The old system keyed by instrument alone and let the topic name imply
+the strategy; making the triple explicit removes that implicit dependence on naming, without giving
+the arithmetic an identity it never uses.
+
+### Still open: D4b, D4c, D4d
+
+| | Decides | Blocks |
+|---|---|---|
+| **D4b** | the replay boundary: stable sequence identity, cross-topic ordering, atomic capture with the snapshot | when a checkpoint is valid |
+| **D4c** | persistence: `StorageMapping` refuses arrays, so the id set cannot be a column | whether a `PositionCheckpoint` schema can be written at all |
+| **D4d** | retention: the unbounded id set, and live redelivery after pruning | operational safety |
+
+**Item 5 of the original list is resolved**, not open: D1 decided against an instrument-spec version
+for v1 and recorded that historical reinterpretation is therefore undetectable.
+
 ### D4 is not yet a complete protocol: six things still unspecified
 
 The above fixes the identity and the snapshot's accounting half. These remain open, and each can

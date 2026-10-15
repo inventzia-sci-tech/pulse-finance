@@ -76,15 +76,15 @@ class InstrumentSpecTest {
         // than performed silently. Converting is a deliberate cash-flow event.
         PositionTracker t = PositionTracker.startingFlat(InstrumentSpec.cash("ACME", "USD"));
 
-        t.applyFee(new BigDecimal("1.00"), "USD");
-        t.applyExternalCashFlow(new BigDecimal("100.00"), "usd");     // case-insensitive
+        t.applyFeeInCurrency(new BigDecimal("1.00"), "USD", "f1");
+        t.applyExternalCashFlowInCurrency(new BigDecimal("100.00"), "usd", "c1");     // case-insensitive
         assertThat(t.cumulativeFees()).isEqualByComparingTo(new BigDecimal("1.00"));
 
-        assertThatThrownBy(() -> t.applyFee(new BigDecimal("1.00"), "EUR"))
+        assertThatThrownBy(() -> t.applyFeeInCurrency(new BigDecimal("1.00"), "EUR", "f2"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("EUR")
                 .hasMessageContaining("accounted in USD");
-        assertThatThrownBy(() -> t.applyExternalCashFlow(new BigDecimal("5"), "GBP"))
+        assertThatThrownBy(() -> t.applyExternalCashFlowInCurrency(new BigDecimal("5"), "GBP", "c2"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("deliberate cash-flow event");
 
@@ -96,7 +96,7 @@ class InstrumentSpecTest {
     void aRestoredTrackerRecoversItsInstrumentNotJustItsMultiplier() {
         InstrumentSpec cl = InstrumentSpec.contract("CL", new BigDecimal("1000"), "USD");
         PositionTracker original = PositionTracker.startingFlat(cl);
-        original.applyTrade(Side.BUY, new BigDecimal("2"), new BigDecimal("68.47"));
+        original.applyTrade(Side.BUY, new BigDecimal("2"), new BigDecimal("68.47"), "ev1");
 
         PositionTracker restored = PositionTracker.restore(original.snapshot());
         assertThat(restored.instrument()).isEqualTo(cl);

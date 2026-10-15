@@ -45,8 +45,9 @@ import java.util.TreeSet;
  * @param instrument                 the instrument's reference data in force (D1). Carried
  *                                   whole rather than as a bare multiplier so a restored
  *                                   tracker also recovers its currency and quantity scale
- * @param appliedExecutionIds        execution ids already applied. Held as an unordered
- *                                   {@link Set}; use {@link #canonicalExecutionIds()} when
+ * @param appliedEventIds        ids of every event already applied (trades, fees,
+ *                                   cash flows and corporate actions share one set). Held as an unordered
+ *                                   {@link Set}; use {@link #canonicalEventIds()} when
  *                                   serialising, because a checkpoint must be byte-stable and
  *                                   set iteration order is not.
  */
@@ -60,7 +61,7 @@ public record PositionSnapshot(BigDecimal cash,
                                BigDecimal openingEquity,
                                BigDecimal openingUnrealizedPnl,
                                InstrumentSpec instrument,
-                               Set<String> appliedExecutionIds) {
+                               Set<String> appliedEventIds) {
 
     public PositionSnapshot {
         Objects.requireNonNull(cash, "cash");
@@ -80,9 +81,9 @@ public record PositionSnapshot(BigDecimal cash,
         // Defensive copy. Note that Set.copyOf gives NO ordering guarantee - an earlier version
         // wrapped a LinkedHashSet and claimed insertion order was preserved, which was simply
         // false: Set.copyOf discards it. Byte-stability for serialisation comes from
-        // canonicalExecutionIds() instead, which imposes an order rather than hoping for one.
-        appliedExecutionIds = Set.copyOf(
-                Objects.requireNonNull(appliedExecutionIds, "appliedExecutionIds"));
+        // canonicalEventIds() instead, which imposes an order rather than hoping for one.
+        appliedEventIds = Set.copyOf(
+                Objects.requireNonNull(appliedEventIds, "appliedEventIds"));
     }
 
     /**
@@ -92,7 +93,7 @@ public record PositionSnapshot(BigDecimal cash,
      * a different order are the same accounting state, and their checkpoints should be identical
      * bytes. Insertion order would make them differ and defeat any checkpoint comparison.
      */
-    public List<String> canonicalExecutionIds() {
-        return List.copyOf(new TreeSet<>(appliedExecutionIds));
+    public List<String> canonicalEventIds() {
+        return List.copyOf(new TreeSet<>(appliedEventIds));
     }
 }
