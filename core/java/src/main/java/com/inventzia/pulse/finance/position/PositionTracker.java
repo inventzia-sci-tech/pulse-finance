@@ -127,6 +127,20 @@ public final class PositionTracker {
     private BigDecimal cumulativeFees;
     private BigDecimal cumulativeExternalCashFlow;
 
+    /**
+     * Cost basis moved out of this position by a corporate action, cumulatively (D3).
+     *
+     * <p>The fifth term. A spin-off transfers basis to another instrument: the notional falls with
+     * no cash, no trade and no fee, so unrealized PnL rises by the transferred amount while
+     * nothing was earned. Without this term the residual would be exactly that amount.
+     *
+     * <p>Note what does <em>not</em> need it. A pure ratio split scales the position and preserves
+     * the notional, and the caller supplies the correspondingly adjusted mark, so
+     * {@code (position x r) x (mark / r) - notional} is unchanged and so is equity. Splits balance
+     * on the original four terms.
+     */
+    private BigDecimal cumulativeAdjustment;
+
     /** Execution ids already applied, for D4 duplicate rejection. */
     private final Set<String> appliedExecutionIds;
 
@@ -135,6 +149,7 @@ public final class PositionTracker {
                             BigDecimal signedNotional, BigDecimal cash,
                             BigDecimal grossRealizedPnl, BigDecimal cumulativeFees,
                             BigDecimal cumulativeExternalCashFlow,
+                            BigDecimal cumulativeAdjustment,
                             Set<String> appliedExecutionIds) {
         this.instrument = instrument;
         this.openingEquity = openingEquity;
@@ -145,6 +160,7 @@ public final class PositionTracker {
         this.grossRealizedPnl = grossRealizedPnl;
         this.cumulativeFees = cumulativeFees;
         this.cumulativeExternalCashFlow = cumulativeExternalCashFlow;
+        this.cumulativeAdjustment = cumulativeAdjustment;
         this.appliedExecutionIds = new LinkedHashSet<>(appliedExecutionIds);
     }
 
@@ -159,7 +175,8 @@ public final class PositionTracker {
     public static PositionTracker startingFlat(InstrumentSpec instrument) {
         return new PositionTracker(Objects.requireNonNull(instrument, "instrument"),
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, Set.of());
     }
 
     /**
@@ -191,7 +208,8 @@ public final class PositionTracker {
         if (openingPosition.signum() == 0) {
             return new PositionTracker(instrument, openingCash, BigDecimal.ZERO,
                     BigDecimal.ZERO, BigDecimal.ZERO, openingCash,
-                    BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
+                    BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                    Set.of());
         }
         Objects.requireNonNull(openingVwap, "openingVwap");
         Objects.requireNonNull(openingMark, "openingMark");
@@ -201,7 +219,8 @@ public final class PositionTracker {
         BigDecimal openingUnrealized = openingPosition.multiply(openingMark.subtract(openingVwap))
                 .multiply(mult);
         return new PositionTracker(instrument, baseline, openingUnrealized, openingPosition,
-                notional, openingCash, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
+                notional, openingCash, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, Set.of());
     }
 
     /**
@@ -218,14 +237,15 @@ public final class PositionTracker {
         requirePublishable(s.signedPosition(), "snapshot.signedPosition");
         return new PositionTracker(s.instrument(), s.openingEquity(), s.openingUnrealizedPnl(),
                 s.signedPosition(), s.signedNotional(), s.cash(), s.grossRealizedPnl(),
-                s.cumulativeFees(), s.cumulativeExternalCashFlow(), s.appliedExecutionIds());
+                s.cumulativeFees(), s.cumulativeExternalCashFlow(), s.cumulativeAdjustment(),
+                s.appliedExecutionIds());
     }
 
     /** This tracker's complete state, for persistence or a later {@link #restore}. */
     public PositionSnapshot snapshot() {
         return new PositionSnapshot(cash, signedPosition, signedNotional, grossRealizedPnl,
-                cumulativeFees, cumulativeExternalCashFlow, openingEquity, openingUnrealizedPnl,
-                instrument, appliedExecutionIds);
+                cumulativeFees, cumulativeExternalCashFlow, cumulativeAdjustment, openingEquity,
+                openingUnrealizedPnl, instrument, appliedExecutionIds);
     }
 
     // ------------------------------------------------------------------
@@ -361,9 +381,42 @@ public final class PositionTracker {
         signedNotional = nextNotional;
         grossRealizedPnl = nextGross;
         if (executionId != null) {
-            appliedExecutionIds.add(executionId);      // last: only a applied trade is recorded
+            appliedExecutionIds.add(executionId);      // last: only an applied trade is recorded
         }
+        assertReconciled("applyTrade");
         return outcome;
+    }
+
+    /**
+     * Move cost basis out of this position without a trade, a fee or any cash (D3).
+     *
+     * <p>The spin-off case: part of the holding's basis belongs to a different instrument from now
+     * on. The notional falls by {@code notionalRemoved} and the same amount accumulates in
+     * {@link #cumulativeAdjustment()}, so unrealized PnL rises while net PnL does not move. A
+     * negative value transfers basis in.
+     *
+     * <p><b>Not for splits.</b> A ratio split preserves the notional and scales the position, and
+     * balances on the four original terms. There is no input for one yet, and adding one is
+     * separate work: the legacy implementation is not a usable guide, since it built a
+     * {@code BigDecimal} from a {@code double} and truncated the position with a {@code (long)}
+     * cast under its own {@code // TODO}.
+     *
+     * @throws IllegalArgumentException if the transfer would leave basis of the opposite sign to
+     *                                  the position holding it
+     */
+    public void applyBasisAdjustment(BigDecimal notionalRemoved) {
+        Objects.requireNonNull(notionalRemoved, "notionalRemoved");
+        BigDecimal next = signedNotional.subtract(notionalRemoved);
+        if (signedPosition.signum() != 0 && next.signum() != 0
+                && next.signum() != signedPosition.signum()) {
+            throw new IllegalArgumentException(
+                    "a basis transfer of " + notionalRemoved.toPlainString() + " would leave a "
+                    + "notional of " + next.toPlainString() + " against a position of "
+                    + signedPosition.toPlainString() + ", which is the opposite sign");
+        }
+        signedNotional = next;
+        cumulativeAdjustment = cumulativeAdjustment.add(notionalRemoved);
+        assertReconciled("applyBasisAdjustment");
     }
 
     /** A standalone fee in the instrument's own currency. */
@@ -371,6 +424,7 @@ public final class PositionTracker {
         requirePositive(fee, "fee");
         cash = cash.subtract(fee);
         cumulativeFees = cumulativeFees.add(fee);
+        assertReconciled("applyFee");
     }
 
     /**
@@ -396,6 +450,7 @@ public final class PositionTracker {
         Objects.requireNonNull(amount, "amount");
         cash = cash.add(amount);
         cumulativeExternalCashFlow = cumulativeExternalCashFlow.add(amount);
+        assertReconciled("applyExternalCashFlow");
     }
 
     /** An external cash flow, with its currency stated; rejected unless it matches (D1). */
@@ -418,6 +473,9 @@ public final class PositionTracker {
     public BigDecimal cumulativeFees() { return cumulativeFees; }
 
     public BigDecimal cumulativeExternalCashFlow() { return cumulativeExternalCashFlow; }
+
+    /** Cost basis moved out by corporate actions, cumulatively (D3). */
+    public BigDecimal cumulativeAdjustment() { return cumulativeAdjustment; }
 
     /** This instrument's reference data (D1). */
     public InstrumentSpec instrument() { return instrument; }
@@ -536,8 +594,42 @@ public final class PositionTracker {
     public BigDecimal reconciliationDiscrepancy(BigDecimal mark) {
         BigDecimal fromComponents = grossRealizedPnl
                 .add(unrealizedPnlThisPeriod(mark))
-                .subtract(cumulativeFees);
+                .subtract(cumulativeFees)
+                .subtract(cumulativeAdjustment);
         return netPnl(mark).subtract(fromComponents);
+    }
+
+    /**
+     * Fail immediately if the five-term identity no longer holds (D3).
+     *
+     * <p>Called after every mutation, so the operation that broke the books is named rather than
+     * the discrepancy being discovered at the next report, by which time the cause is gone. A
+     * non-zero residual is a defect in this class, never bad input: every input is validated
+     * before it is applied, and the identity is an arithmetic consequence of the state, not a
+     * claim about the data.
+     *
+     * <p>The residual is <b>mark-independent</b>, which is what makes this check possible without
+     * a price: in
+     * {@code netPnl(m) - [gross + (unrealized(m) - openingUnrealized) - fees - adjustment]}
+     * the {@code m} terms cancel, since {@code netPnl} and {@code unrealized} both carry
+     * {@code signedPosition x m x multiplier} with opposite signs. Evaluated at zero for that
+     * reason, and {@code theResidualIsMarkIndependent} pins the property.
+     *
+     * @throws IllegalStateException naming the operation and the residual
+     */
+    private void assertReconciled(String operation) {
+        BigDecimal residual = reconciliationDiscrepancy(BigDecimal.ZERO);
+        if (residual.signum() != 0) {
+            throw new IllegalStateException(
+                    "the reconciliation identity no longer holds after " + operation
+                    + ": residual " + residual.toPlainString() + ". This is a defect in "
+                    + "PositionTracker, not a data problem; the accounting cannot be trusted and "
+                    + "the run must not continue. State: position=" + signedPosition
+                    + " notional=" + signedNotional + " cash=" + cash
+                    + " gross=" + grossRealizedPnl + " fees=" + cumulativeFees
+                    + " externalCashFlow=" + cumulativeExternalCashFlow
+                    + " adjustment=" + cumulativeAdjustment);
+        }
     }
 
     /** Whether this execution id has already been applied (D4). */

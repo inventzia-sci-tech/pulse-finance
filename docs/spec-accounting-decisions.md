@@ -150,50 +150,77 @@ reader meets it as a known limit instead of discovering it through a rejected ro
 
 ## D3. Reconciliation equations
 
-**Recommendation: the four-term identity, already implemented and already enforced.** This decision
-is effectively settled by the fixtures; it is recorded here so it is not re-litigated.
+**DECIDED and implemented.** Five terms, checked at runtime after every mutation.
 
 ```
-equity(t)        = cash(t) + signedPosition(t) × mark(t) × multiplier
-netPnl(t)        = equity(t) − openingEquity − cumulativeExternalCashFlow(t)
+equity(t)      = cash(t) + signedPosition(t) x mark(t) x multiplier
+netPnl(t)      = equity(t) - openingEquity - cumulativeExternalCashFlow(t)
 
-netPnl(t)        ==  grossRealizedPnl(t)
-                   + ( unrealizedPnl(t) − openingUnrealizedPnl )
-                   − cumulativeFees(t)
+netPnl(t)     ==  grossRealizedPnl(t)
+                + ( unrealizedPnl(t) - openingUnrealizedPnl )
+                - cumulativeFees(t)
+                - cumulativeAdjustment(t)
 
-where unrealizedPnl(t) = ( signedPosition(t) × mark(t) − signedNotional(t) ) × multiplier
+where unrealizedPnl(t) = ( signedPosition(t) x mark(t) - signedNotional(t) ) x multiplier
 ```
 
-**Unrealized PnL is computed from the signed notional, never from the VWAP.** The two forms are
-algebraically identical only when the VWAP divides exactly, precisely the case that cannot be
-assumed. An earlier draft of this spec wrote the VWAP form, which reads a rounded value back into an
-accounting figure; on `recurring-vwap-partial-reduce` that is not exact and the identity drifts.
+**Unrealized PnL comes from the signed notional, never from the VWAP.** The two forms agree only
+when the VWAP divides exactly, which is the case that cannot be assumed. The original did this
+correctly (`PosPnLTracker:207-208` computes `mark x sgndPos` then `.minus(posVwap)`, where
+`posVwap` holds the signed notional) and an earlier draft of this spec regressed from it.
 
-Worth noting that **the original did this correctly** and the earlier draft was a regression from
-it: `PosPnLTracker:207-208` computes `_unRealizedPnl = mark × sgndPos` then `.minus(posVwap)`, and
-its `posVwap` field holds the signed cost notional (`getUnitVwap()` divides it by the position on
-read). The old field name is misleading; the arithmetic behind it was right.
+**The terms are separate on purpose.** `grossRealizedPnl` is trading PnL before fees;
+`cumulativeFees` nets off separately; `cumulativeExternalCashFlow` changes equity without producing
+trading PnL, and must be subtracted or a 10,000 deposit reports as 10,000 of profit;
+`openingUnrealizedPnl` is netted out so a period starting mid-life does not report a pre-existing
+gain as this period's profit.
 
-**The terms are separate on purpose.**
+**`pnl1 == pnl2` is not a valid invariant.** `fees-only-no-price-move` is the counter-example: a
+round trip at an unchanged price with 7.50 of fees each way leaves gross trading PnL at exactly
+**0** while equity falls **15**.
 
-- `grossRealizedPnl` is trading PnL **before** fees.
-- `cumulativeFees` reduces cash and nets off separately.
-- `cumulativeExternalCashFlow` (deposits, withdrawals, dividends received) changes equity without
-  producing trading PnL, and must be subtracted or a 10,000 deposit reports as 10,000 of profit.
-- `openingUnrealizedPnl` is netted out so a period beginning mid-life does not report a pre-existing
-  mark-to-market gain as this period's profit.
+### The fifth term: corporate-action basis adjustment
 
-**`pnl1 == pnl2` is not a valid invariant** and the old code was right not to assert it, though wrong
-not to define the alternative. The counter-example is in the fixtures as
-`fees-only-no-price-move`: a round trip at an unchanged price with a fee of 7.50 each way leaves
-gross trading PnL at exactly **0** while equity falls by **15**. Only the four-term form holds.
+A spin-off transfers cost basis to another instrument. The notional falls with no cash, no trade and
+no fee, so unrealized PnL rises by the transferred amount while nothing was earned. Without the
+term the residual would be **exactly** that amount, which was measured before implementing it.
 
-**Residual tolerance: exactly zero** at calculation scale. A non-zero residual is a bug in the
-kernel, not a data problem, and callers should treat it as fatal.
+`applyBasisAdjustment(notionalRemoved)` is the input; a negative value transfers basis in. A
+transfer that would leave basis of the opposite sign to the position is refused.
 
-**What pins it.** `reconciliationDiscrepancy()` is asserted zero at **every** checkpoint of every
-fixture (25 of them), not only at the end. Plus the Python identity check, which validates the
-fixtures themselves independently of any implementation.
+**A pure ratio split needs no term**, and this refined the decision as written. Scaling the position
+by `r` while preserving the notional, with the caller supplying the correspondingly adjusted mark,
+leaves `(position x r) x (mark / r) - notional` and equity both unchanged. Splits balance on the
+original four terms. There is deliberately **no split input yet**: adding one is separate work, and
+the legacy implementation is not a usable guide, since it built a `BigDecimal` from a `double` and
+truncated the position with a `(long)` cast under its own `// TODO`.
+
+### Checked at runtime, not only in tests
+
+`assertReconciled` runs after **every** mutation and throws `IllegalStateException` naming the
+operation and the residual. Before this, `reconciliationDiscrepancy()` had nine call sites in tests
+and **none** in main, so the spec's "callers should treat it as fatal" was advice to a caller that
+did not exist.
+
+A non-zero residual is a defect in `PositionTracker`, never bad input: every input is validated
+before it is applied, and the identity is an arithmetic consequence of the state rather than a claim
+about the data. So the only safe response is to stop, and to name the operation that broke it rather
+than let the discrepancy surface at the next report with the cause gone.
+
+**The residual is mark-independent**, which is what makes the check possible without a price: in
+`netPnl(m) - [gross + (unrealized(m) - openingUnrealized) - fees - adjustment]` the `m` terms
+cancel, since `netPnl` and `unrealized` both carry `signedPosition x m x multiplier` with opposite
+signs. Evaluated at zero for that reason, and `theResidualIsMarkIndependent` pins the property at
+four different marks including a negative one.
+
+**Residual tolerance: exactly zero** at calculation scale.
+
+### What pins it
+
+`ReconciliationTest` (7 tests) plus the residual asserted zero at all 25 fixture checkpoints in both
+languages. Mutation-tested: dropping the fifth term, moving basis without recording it, resetting
+the adjustment on restore, and corrupting a fee total are each detected, the last **only** by the
+runtime assertion.
 
 ---
 

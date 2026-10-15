@@ -35,6 +35,9 @@ import java.util.TreeSet;
  * @param grossRealizedPnl           cumulative gross realized trading PnL
  * @param cumulativeFees             cumulative fees
  * @param cumulativeExternalCashFlow cumulative deposits less withdrawals
+ * @param cumulativeAdjustment       cost basis moved out by corporate actions (D3). Carried
+ *                                   because a restored tracker whose adjustment reset to zero
+ *                                   would fail the identity by exactly that amount
  * @param openingEquity              the reporting baseline this tracker measures PnL against
  * @param openingUnrealizedPnl       unrealized PnL already present at that baseline, netted out of
  *                                   every PnL figure so a pre-existing mark-to-market gain is not
@@ -53,6 +56,7 @@ public record PositionSnapshot(BigDecimal cash,
                                BigDecimal grossRealizedPnl,
                                BigDecimal cumulativeFees,
                                BigDecimal cumulativeExternalCashFlow,
+                               BigDecimal cumulativeAdjustment,
                                BigDecimal openingEquity,
                                BigDecimal openingUnrealizedPnl,
                                InstrumentSpec instrument,
@@ -65,6 +69,7 @@ public record PositionSnapshot(BigDecimal cash,
         Objects.requireNonNull(grossRealizedPnl, "grossRealizedPnl");
         Objects.requireNonNull(cumulativeFees, "cumulativeFees");
         Objects.requireNonNull(cumulativeExternalCashFlow, "cumulativeExternalCashFlow");
+        Objects.requireNonNull(cumulativeAdjustment, "cumulativeAdjustment");
         Objects.requireNonNull(openingEquity, "openingEquity");
         Objects.requireNonNull(openingUnrealizedPnl, "openingUnrealizedPnl");
         Objects.requireNonNull(instrument, "instrument");
