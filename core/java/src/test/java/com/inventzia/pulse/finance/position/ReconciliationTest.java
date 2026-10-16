@@ -80,13 +80,61 @@ class ReconciliationTest {
     }
 
     @Test
-    void aTransferThatWouldInvertTheBasisIsRefused() {
-        PositionTracker t = withPosition();            // long 100, notional 5000
-        assertThatThrownBy(() -> t.applyBasisAdjustment(new BigDecimal("6000"), "ev10"))
+    void theAdjustmentTermIsMonetaryNotRawNotional() {
+        // The two differ by the contract multiplier, and the identity is monetary throughout. At
+        // CL's 1000, removing 1 of notional raises unrealized PnL by 1000, so accumulating the raw
+        // 1 leaves a residual of -999. Invisible at multiplier 1, wrong for every real contract.
+        InstrumentSpec cl = InstrumentSpec.contract("CL", new BigDecimal("1000"), "USD");
+        PositionTracker t = PositionTracker.startingFlat(cl);
+        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("50"), "f1");
+
+        assertThat(t.applyBasisAdjustment(BigDecimal.ONE, "spin-1")).isTrue();
+        assertThat(t.signedNotional()).as("notional is unmultiplied")
+                .isEqualByComparingTo(new BigDecimal("499"));
+        assertThat(t.cumulativeAdjustment()).as("the adjustment term is monetary")
+                .isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(t.reconciliationDiscrepancy(new BigDecimal("50")))
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aNonzeroAdjustmentOnAFlatPositionIsRefusedBeforeMutation() {
+        // The one inadmissible state: unrealized PnL on no position. PositionSnapshot already
+        // refuses it, so admitting it here produced a tracker that could not be checkpointed.
+        PositionTracker t = PositionTracker.startingFlat(ACME);
+        assertThatThrownBy(() -> t.applyBasisAdjustment(BigDecimal.ONE, "ev10"))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("opposite sign");
+                .hasMessageContaining("flat position");
         assertThat(t.signedNotional()).as("a refused transfer changes nothing")
-                .isEqualByComparingTo(new BigDecimal("5000"));
+                .isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(t.cumulativeAdjustment()).isEqualByComparingTo(BigDecimal.ZERO);
+        t.snapshot();                                  // must remain checkpointable
+    }
+
+    @Test
+    void basisAndPositionNeedNotShareASign() {
+        // A long acquired at a negative price holds a negative notional legitimately. The former
+        // same-sign rule rejected even a zero-valued adjustment against such a position.
+        PositionTracker t = PositionTracker.startingFlat(ACME);
+        t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("-5"), "neg-1");
+        assertThat(t.signedNotional()).isEqualByComparingTo(new BigDecimal("-50"));
+
+        assertThat(t.applyBasisAdjustment(BigDecimal.ZERO, "ev11")).isTrue();
+        assertThat(t.applyBasisAdjustment(new BigDecimal("10"), "ev12")).isTrue();
+        assertThat(t.signedNotional()).isEqualByComparingTo(new BigDecimal("-60"));
+        assertThat(t.reconciliationDiscrepancy(new BigDecimal("-4")))
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void transferringMoreBasisThanIsHeldIsPermittedAndBalances() {
+        // Now allowed: a negative remainder on a long is representable and the identity holds
+        // through it. Whether an action should do so is a question about the data, not arithmetic.
+        PositionTracker t = withPosition();            // long 100, notional 5000
+        assertThat(t.applyBasisAdjustment(new BigDecimal("6000"), "ev13")).isTrue();
+        assertThat(t.signedNotional()).isEqualByComparingTo(new BigDecimal("-1000"));
+        assertThat(t.reconciliationDiscrepancy(new BigDecimal("50")))
+                .isEqualByComparingTo(BigDecimal.ZERO);
     }
 
     @Test

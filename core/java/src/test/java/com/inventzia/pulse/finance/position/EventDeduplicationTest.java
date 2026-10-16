@@ -92,10 +92,14 @@ class EventDeduplicationTest {
     void aRefusedEventDoesNotClaimItsId() {
         // A rejected mutation must leave the id unused, or a corrected retry would be swallowed
         // as a duplicate. This is the same property the atomicity work established for trades.
-        PositionTracker t = withPosition();
-        assertThatThrownBy(() -> t.applyBasisAdjustment(new BigDecimal("99999"), "spin-2"))
+        // The trigger is a nonzero adjustment on a flat tracker, the one state the arithmetic
+        // cannot admit. Transferring more basis than is held is legal and so cannot serve here.
+        PositionTracker flat = PositionTracker.startingFlat(ACME);
+        assertThatThrownBy(() -> flat.applyBasisAdjustment(new BigDecimal("99999"), "spin-2"))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThat(t.hasApplied("spin-2")).isFalse();
+        assertThat(flat.hasApplied("spin-2")).isFalse();
+
+        PositionTracker t = withPosition();
         assertThat(t.applyBasisAdjustment(new BigDecimal("1000"), "spin-2")).isTrue();
     }
 

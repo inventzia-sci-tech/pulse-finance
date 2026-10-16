@@ -404,9 +404,17 @@ public final class PositionTracker {
      * Move cost basis out of this position without a trade, a fee or any cash (D3).
      *
      * <p>The spin-off case: part of the holding's basis belongs to a different instrument from now
-     * on. The notional falls by {@code notionalRemoved} and the same amount accumulates in
-     * {@link #cumulativeAdjustment()}, so unrealized PnL rises while net PnL does not move. A
+     * on. The notional falls by {@code notionalRemoved}, so unrealized PnL rises, and the same
+     * economic amount accumulates in {@link #cumulativeAdjustment()}, so net PnL does not move. A
      * negative value transfers basis in.
+     *
+     * <p><b>Units.</b> The two are not the same number. {@code notionalRemoved} is in the units of
+     * {@link #signedNotional()}, which is quantity x price and carries <em>no</em> contract
+     * multiplier, because that is what it is subtracted from. {@code cumulativeAdjustment} is
+     * <em>monetary</em>, because every other term of the reconciliation identity is, so what
+     * accumulates is {@code notionalRemoved x multiplier}. Conflating the two leaves a residual of
+     * {@code notionalRemoved x (multiplier - 1)}, which is invisible at multiplier 1 and wrong for
+     * every real futures contract.
      *
      * <p><b>Not for splits.</b> A ratio split preserves the notional and scales the position, and
      * balances on the four original terms. There is no input for one yet, and adding one is
@@ -414,8 +422,23 @@ public final class PositionTracker {
      * {@code BigDecimal} from a {@code double} and truncated the position with a {@code (long)}
      * cast under its own {@code // TODO}.
      *
-     * @throws IllegalArgumentException if the transfer would leave basis of the opposite sign to
-     *                                  the position holding it
+     * <p><b>What is rejected.</b> Only one state is arithmetically inadmissible: a flat position
+     * holding a nonzero notional, which would report unrealized PnL on nothing and is already
+     * refused by {@link PositionSnapshot}. Since a flat tracker's notional is zero, that makes zero
+     * the only adjustment a flat tracker accepts.
+     *
+     * <p>No sign relationship between basis and position is required. An earlier version demanded
+     * that they share a sign, which is false as soon as prices may be negative: a long acquired at
+     * -5 holds a negative notional legitimately, and the rule rejected even a zero-valued
+     * adjustment against it. It also means basis may be transferred out beyond the whole of it,
+     * leaving a negative remainder on a long. That is representable and the identity holds through
+     * it; whether a particular corporate action should do so is a question about the data, to be
+     * answered by the caller, not an invariant of the arithmetic.
+     *
+     * <p>Validated before anything is committed, so a rejected adjustment leaves the tracker
+     * untouched and its event id unclaimed.
+     *
+     * @throws IllegalArgumentException if a nonzero adjustment is applied to a flat position
      */
     public boolean applyBasisAdjustment(BigDecimal notionalRemoved, String eventId) {
         Objects.requireNonNull(notionalRemoved, "notionalRemoved");
@@ -423,16 +446,18 @@ public final class PositionTracker {
         if (appliedEventIds.contains(eventId)) {
             return false;
         }
-        BigDecimal next = signedNotional.subtract(notionalRemoved);
-        if (signedPosition.signum() != 0 && next.signum() != 0
-                && next.signum() != signedPosition.signum()) {
+        BigDecimal nextNotional = signedNotional.subtract(notionalRemoved);
+        if (signedPosition.signum() == 0 && nextNotional.signum() != 0) {
             throw new IllegalArgumentException(
-                    "a basis transfer of " + notionalRemoved.toPlainString() + " would leave a "
-                    + "notional of " + next.toPlainString() + " against a position of "
-                    + signedPosition.toPlainString() + ", which is the opposite sign");
+                    "a basis transfer of " + notionalRemoved.toPlainString() + " would leave a flat "
+                    + "position carrying a notional of " + nextNotional.toPlainString()
+                    + ", which would report unrealized PnL on no position");
         }
-        signedNotional = next;
-        cumulativeAdjustment = cumulativeAdjustment.add(notionalRemoved);
+
+        // ---- commit ----
+        signedNotional = nextNotional;
+        cumulativeAdjustment = cumulativeAdjustment
+                .add(notionalRemoved.multiply(instrument.multiplier()));
         appliedEventIds.add(eventId);
         assertReconciled("applyBasisAdjustment");
         return true;
@@ -517,7 +542,11 @@ public final class PositionTracker {
 
     public BigDecimal cumulativeExternalCashFlow() { return cumulativeExternalCashFlow; }
 
-    /** Cost basis moved out by corporate actions, cumulatively (D3). */
+    /**
+     * Cost basis moved out by corporate actions, cumulatively, as a <em>monetary</em> amount (D3):
+     * the notional removed multiplied by the contract multiplier, so it is commensurable with the
+     * other terms of the reconciliation identity. See {@link #applyBasisAdjustment}.
+     */
     public BigDecimal cumulativeAdjustment() { return cumulativeAdjustment; }
 
     /** This instrument's reference data (D1). */

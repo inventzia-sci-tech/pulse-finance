@@ -185,8 +185,26 @@ A spin-off transfers cost basis to another instrument. The notional falls with n
 no fee, so unrealized PnL rises by the transferred amount while nothing was earned. Without the
 term the residual would be **exactly** that amount, which was measured before implementing it.
 
-`applyBasisAdjustment(notionalRemoved)` is the input; a negative value transfers basis in. A
-transfer that would leave basis of the opposite sign to the position is refused.
+`applyBasisAdjustment(notionalRemoved, eventId)` is the input; a negative value transfers basis in.
+
+**The term is monetary; the parameter is not.** `notionalRemoved` is in the units of
+`signedNotional`, which is quantity x price with no contract multiplier, because that is what it is
+subtracted from. Every other term of the identity is monetary, so what accumulates is
+`notionalRemoved x multiplier`. Conflating them leaves a residual of
+`notionalRemoved x (multiplier - 1)`: zero at multiplier 1, and wrong for every real futures
+contract. A CL probe at multiplier 1000 measured -999 on a transfer of 1.
+
+**One state is refused, and no sign rule applies.** A nonzero adjustment on a flat position would
+report unrealized PnL on no position, which `PositionSnapshot` already refuses, so a tracker
+admitting it could not be checkpointed. Since a flat tracker's notional is zero, zero is the only
+adjustment it accepts. No sign relationship between basis and position is required: a long acquired
+at a negative price holds a negative notional legitimately, so demanding that the two share a sign
+rejects valid states, including a zero-valued adjustment against such a position. Transferring more
+basis than is held is therefore permitted, and the identity holds through the negative remainder;
+whether a given action should do that is a question about the data, for the caller.
+
+Validation precedes the commit, so a refused adjustment leaves the tracker untouched and its event
+id unclaimed, which a corrected retry needs.
 
 **A pure ratio split needs no term**, and this refined the decision as written. Scaling the position
 by `r` while preserving the notional, with the caller supplying the correspondingly adjusted mark,
