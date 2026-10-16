@@ -1014,3 +1014,115 @@ expanding scope.
    or corporate-action remainders), currency conversion and the initially supported instrument
    model before fixing the schemas. These affect the accounting kernel and portfolio aggregation;
    leaving them until after implementation risks a schema and arithmetic redesign.
+
+## A record of the wrong turns in the recovery design
+
+This section exists because three successive assumptions about recovery were wrong, each one
+generated work that had to be thrown away, and the pattern connecting them is worth keeping. None of
+them came from a requirement. Each was a mechanism inferred early and then defended.
+
+**1. That the checkpoint belonged in SQL.** Nobody asked for a database. The assumption arrived on
+its own and then shaped everything downstream: because `StorageMapping` maps scalars and refuses
+collections, the applied-event id set looked unpersistable, and "collections cannot be persisted by
+the scalar SQL mapper" was written down as one of six things blocking the recovery protocol. It was
+not a property of the problem. It was a property of a store nobody had chosen. The same assumption
+made the checkpoint a *datum*, which it is not: a datum is published to consumers, while a
+checkpoint is read by exactly one process, its own, at startup. The question that dissolved it was
+"Why do we need to save it to SQL?", and the answer was that we do not. The old system wrote a file,
+and on the choice of store it was simply right. What it got wrong was the record (no applied event
+ids, no replay boundary) and the write (in place, so a crash lost the state outright).
+
+**2. That the replay boundary was a time.** Having assumed a database, the boundary was then assumed
+to be `(eventTime, sequence)`, which forced a further requirement: since a `sequence` is per topic
+and restarts at zero, the boundary had to become a *vector* across topics with a tie-breaking rule
+for same-timestamp events from different sources, or two replays of one input could diverge. That
+complexity was entirely self-inflicted by choosing time as the boundary. Time is the one thing a
+fill is unreliable about: a late fill carries an event time earlier than records already written, so
+a time-filtered reader skips it as "before the window" and the fill is lost with nothing to show it
+ever arrived (`JsonlReaderGateway.java:108-110`). A position in the journal has none of these
+properties. It is single, monotone by construction, and exact.
+
+**3. That the applied-id set was unbounded, and that bounding it was merely an operational
+concern.** The set only ever has to span the checkpoint boundary to now; everything before it is
+already folded into the cumulative totals, so unboundedness was never real. But the reverse
+assumption, that pruning is therefore harmless housekeeping, is also wrong: once ids are dropped the
+set can no longer distinguish "never applied" from "applied and forgotten", so a resent fill from
+before the boundary re-applies and double counts, leaving the books internally consistent and simply
+wrong. Pruning needs a recorded watermark or the set lies about what it has seen.
+
+**The frame that replaces all three.** The state at any moment is a status line plus the events
+after it that affect the position. That is the entire protocol. Everything else follows from
+requiring two things of it: both halves must be durable, and the join between them must be exact.
+The join is what the three wrong turns kept obscuring. An offset into the journal, captured in the
+same transition that produces the status line, is an exact join. A timestamp is not.
+
+**The pattern worth naming.** In all three cases a mechanism was inferred before the requirement was
+stated, and the subsequent design went into defending the inferred mechanism's weaknesses rather
+than into the requirement. The six-item list of things "still unspecified" was, on inspection,
+partly a list of consequences of an unexamined choice of store.
+
+## Position-affecting events beyond trades: corporate actions
+
+The frame above says "the events after the status line that affect the position", and trades are not
+the only such events. A position changes without any trade when a corporate action lands: a split
+changes the share count, a share dividend or rights issue adds shares, a cash dividend moves cash. A
+recovery protocol that replays only fills rebuilds the wrong state across any ex-date in its window,
+and does so silently, because the arithmetic stays internally consistent.
+
+An earlier generation of the old code implemented these. Its conclusion, as remembered by the
+author, is that whatever the action is called, its effect on a position reduces to at most three
+corrective factors: a **share multiplier** (splits and reverse splits), a **share addend**, positive
+or negative (share dividends, issues) and a **cash addend**, positive or negative (cash dividends).
+That is the shape proposed for a single generic `CorpAction` datum: the standard event fields, a
+free-text `description`, and those three factors.
+
+The intermediate generation on this disk corroborates it. `A_CorpAction` declares
+`neutralAddend = 0.0` and `neutralMultiplier = 1.0` and carries a design note explaining why: some
+actions are intrinsically additive and some intrinsically multiplicative, and converting one into
+the other requires assuming an anchor price, so each action is expressed through its own natural
+adjustment and returns the neutral element for the other kind. One generic datum with neutral
+defaults is the same idea, made concrete rather than abstract. Only `Split` was ever implemented
+there, which matches the recollection that the fuller set lived in a version not on this disk.
+
+Five points to settle when this is built. They are recorded now because four of them touch
+decisions already taken.
+
+**1. Carry the ratio, not a pre-divided multiplier.** A three-for-one split as a decimal multiplier
+is 0.333333333333, which violates the kernel's first standing rule, that any new division must be
+either exact or cancelling. The old `Split` already avoids this by keeping the ratio as two numbers
+and dividing only at the point of use. Carry `preUnit` and `aftUnit` as integers and apply them as a
+multiply followed by a divide, so the division cancels and no precision is invented.
+
+**2. A split and a share dividend are pure quantity transforms, and the kernel is already shaped for
+them.** Because signed notional rather than VWAP is the source of truth, neither action touches
+cost. A two-for-one split doubles the position and leaves signed notional unchanged, so the reported
+VWAP halves exactly, with no realized or unrealized PnL effect. A share dividend adds quantity at
+zero cost, likewise leaving notional alone and lowering the reported VWAP. Had VWAP been stored
+instead of derived, both would have required a rounding decision. Here they require none, which is a
+direct benefit of the D2 decision and worth stating as a test case rather than a hope.
+
+**3. Classify the cash addend before implementing it.** A cash dividend is income, not trading
+profit. `applyExternalCashFlow` would keep it out of gross realized PnL while keeping the
+reconciliation identity whole, which is probably right, but it is a reporting decision with tax
+consequences and it should be made explicitly rather than by picking whichever entry point already
+exists. The old class carried `getTaxPercent` and `isVulontary`, so withholding and voluntary
+elections were in view even though neither is in scope for a first version.
+
+**4. The identity rules from D4a apply unchanged, with one addition.** A corporate action needs a
+mandatory event id like every other mutation, or a replayed split multiplies the position twice.
+The addition is that corporate actions are announced, then revised, then sometimes cancelled, so the
+id must be stable across revisions and a revision must arrive as a new superseding event rather than
+as an edit to a past one. Note also that three times are in play: ex date, record date and the time
+the event reached the engine. Only the last orders the replay, for the same reason as in wrong turn
+2 above; ex date is data about the action, not a position in the stream.
+
+**5. A delisting is a corporate action, and it is the event that makes a position unmarkable.** This
+connects the generic datum to the blacklist lifecycle: the transition into "untracked" should arrive
+as an event with an id, be recorded in the checkpoint, and be reversible by a later event if the name
+returns. That is the recorded two-way transition the blacklist section asks for, and corporate
+actions are where it comes from.
+
+Scope note: the proposal is one generic datum with three corrective factors and a description,
+validated at application level, and explicitly not a taxonomy of every corporate action. Voluntary
+actions, elections, withholding tax and fractional-share remainders are out of scope for a first
+version and are named here only so that their absence is a decision.
