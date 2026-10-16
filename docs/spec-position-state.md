@@ -79,10 +79,9 @@ with it because its baseline was implicitly "start of day" and its fills arrived
   boundary. Written by the recovery path, read by nothing else, one per manager so that
   checkpointing many trackers is one atomic rename.
 
-  Corrected 2026-10-16: this originally said "schema", which dragged the checkpoint through
-  `StorageMapping` and created a problem (that mapper refuses collections, so the id set could not
-  be a column) that only existed because of the mistake. A checkpoint is not an event anyone
-  subscribes to. See D4c in `spec-accounting-decisions.md`.
+  A checkpoint is not an event anyone subscribes to, so it is not a datum and does not go through
+  `StorageMapping`, which refuses collections and so could not carry the id set at all. See D4c in
+  `spec-accounting-decisions.md`.
 
 Splitting them means neither compromises for the other: the view can carry bid/ask and a rounded
 VWAP without those entering recovery, and the checkpoint can carry an id set without appearing on a

@@ -259,20 +259,14 @@ applied `(eventTime, sequence)` per subscribed topic; replay resumes strictly af
 
 **A plain JSON file, written temp-then-rename. Not SQL, and not a datum type.**
 
-The original framing asked how to fit a set of ids into a scalar SQL column. That question should
-never have been asked: it followed from assuming the checkpoint was a datum persisted through
-`StorageMapping`, and nothing justified that assumption.
+**What a checkpoint is:** one small record per owner, written periodically by a single writer, read
+once at startup, never queried analytically, never shared between processes. That profile wants a
+durable keyed write, and a relational database buys nothing for it. JSON stores a set of strings as
+an array, which a scalar SQL column cannot do at all.
 
-**What a checkpoint actually is:** one small record per owner, written periodically by a single
-writer, read once at startup, never queried analytically, never shared between processes. That
-profile wants a durable keyed write. A relational database buys nothing for it, and the entire
-difficulty of this item, `StorageMapping` refusing collections, is a property of **the SQL mapper**
-rather than of persistence. JSON stores a set of strings as an array.
-
-This also restores a distinction already made in `spec-position-state.md` and then drifted from:
-the **published view** and the **recovery record** are different artifacts. `PositionState` is the
-view, and it may well go to SQL for history. A checkpoint is not an event anyone subscribes to, so
-treating it as a datum was what dragged the mapper in.
+It follows that the **published view** and the **recovery record** are different artifacts, a
+distinction `spec-position-state.md` also draws. `PositionState` is the view, and it may well go to
+SQL for history. A checkpoint is not an event anyone subscribes to, and is not a datum.
 
 **The old system had the right store.** It wrote CSV state files per strategy. What was wrong was
 the record and the write, not the storage:
@@ -291,13 +285,12 @@ The first two rows are the point: the old file could restore numbers but could n
 double-application on restart nor say where to resume. It was a **state dump, not a checkpoint**.
 
 Note the last row: `split(",")` cannot hold a set of ids without inventing a nested delimiter, so
-the old design would have met this same item the moment it tried to store dedup state. The problem
-was never SQL-specific.
+the old format would have blocked dedup state as surely as a scalar column would. Representing a set
+is the requirement; JSON is the cheapest format that meets it.
 
 **Consequences.** D4b's "capture state and boundary atomically" becomes write-temp-then-rename,
 which for a single writer is simpler and more obviously correct than a database transaction. D4d
-still matters, but a file tolerates a megabyte of ids where a column would not, so it stops being
-urgent. Versioning is a `version` field checked on read, with no generated-schema machinery.
+still matters for correctness, but not for size: a file holds a large id set comfortably. Versioning is a `version` field checked on read, with no generated-schema machinery.
 
 **One file per manager, not per tracker**, so that checkpointing many trackers together is one
 atomic rename. A file per tracker would lose cross-tracker atomicity, which is the one thing a
@@ -338,7 +331,7 @@ how a final disposition (write-off, cash-in-lieu, delisting proceeds) is represe
 Before this, of four mutating inputs exactly one could be deduplicated: `applyTrade` took an
 *optional* execution id, while `applyFee`, `applyExternalCashFlow` and `applyBasisAdjustment` had no
 id at all. On replay a trade deduplicated correctly while the fee beside it **double-charged**, and
-a replayed dividend or spin-off applied twice. The item-3 framing understated it: it is wider than
+a replayed dividend or spin-off applied twice. Framing this as a fee problem understated it: it is wider than
 fees, and worse than it looks, because double-applying a fee leaves the books **internally
 consistent**, so `assertReconciled` cannot catch it. The numbers are simply wrong.
 
@@ -380,61 +373,62 @@ the collection of trackers. The old system keyed by instrument alone and let the
 the strategy; making the triple explicit removes that implicit dependence on naming, without giving
 the arithmetic an identity it never uses.
 
-### Still open: D4b, D4c, D4d
+### Still open: D4b and D4d
 
 | | Decides | Blocks |
 |---|---|---|
-| **D4b** | the replay boundary: stable sequence identity, cross-topic ordering, atomic capture with the snapshot | when a checkpoint is valid |
-| ~~**D4c**~~ | **DECIDED**: a plain JSON file, not SQL and not a datum. See below. | nothing further |
-| **D4d** | retention: the unbounded id set, and live redelivery after pruning | operational safety |
+| **D4b** | the replay boundary: the journal offset, and its atomic capture with the status line | when a checkpoint is valid |
+| **D4d** | retention: the dedup watermark, and redelivery from before it | operational safety |
 
-**Item 5 of the original list is resolved**, not open: D1 decided against an instrument-spec version
-for v1 and recorded that historical reinterpretation is therefore undetectable.
+### D4 is not yet a complete protocol: five things still unspecified
 
-### D4 is not yet a complete protocol: six things still unspecified
-
-The above fixes the identity and the snapshot's accounting half. These remain open, and each can
+The above fixes the identity and the status line's accounting half. These remain open, and each can
 silently break recovery:
 
-**1. Stable sequence identity and ordering across topics.** `(eventTime, sequence)` presumes a
-`sequence` that is stable across a restart and comparable *between* subscribed topics. Neither is
-established. A per-topic counter restarts at zero; a per-engine counter is not reproducible across a
-replay unless it is recorded. The boundary must be defined as a per-topic `(eventTime, sequence)`
-**vector**, with a stated rule for the order in which same-timestamp events from *different* topics
-are applied: otherwise two replays of the same input can produce different states.
+**1. The journal itself, and the offset that indexes it.** The boundary is a position in an
+append-only journal of every position-affecting event, captured as an offset rather than as a time.
+An offset is single and monotone by construction, so it needs no cross-topic ordering rule and no
+reproducible sequence counter. Three things are missing before it can be used. There is no datum
+type for a fill, so nothing is journalled today. Beacon's `JsonlWriterGateway` flushes every 100
+events and never calls fsync, so the crash being recovered from loses up to 100 records, and its
+default `TRUNCATE_EXISTING` would delete the journal on restart; a journal needs flush-per-record,
+a real fsync and append-only opening. And the journal is not only fills: a split or a dividend moves
+the position with no trade, so corporate actions belong in the same stream, or replay across an
+ex-date rebuilds the wrong state while staying internally consistent.
 
-**2. Atomic capture of accounting state and boundary together.** The snapshot and the boundary are
-read at different instants unless something makes them one write. A snapshot taken after event *n*
-but recording boundary *n−1* replays *n* twice; the reverse loses it. Capture must be a single
-transition in the dispatch loop, and the checkpoint write must be atomic with respect to it.
+**2. Atomic capture of accounting state and offset together.** The status line and the offset are
+read at different instants unless something makes them one write. A capture taken after event *n*
+but recording offset *n-1* replays *n* twice; the reverse loses it. Capture must be a single
+transition in the dispatch loop, and the file write atomic with respect to it, which temp-then-rename
+gives.
 
-**3. Applied fee ids, not only execution ids.** The snapshot carries `appliedExecutionIds` only. A
+**3. Applied fee ids, not only execution ids.** The status line carries `appliedExecutionIds` only. A
 commission billed separately from its fill (`applyFee`) has no id and no dedup, so a replayed fee
 double-charges while the trade beside it correctly deduplicates. `applyFee` needs a fee id and the
-snapshot a second set.
+record a second set.
 
-**4. ~~Collections cannot be persisted by the scalar SQL mapper.~~ RESOLVED by not using SQL.**
-This item existed only because the checkpoint was assumed to be a datum persisted through
-`StorageMapping`. It is neither. See "D4c: the checkpoint is a file" below.
-
-**5. Instrument metadata and its version.** Reproducing a historical interpretation needs the
+**4. Instrument metadata and its version.** Reproducing a historical interpretation needs the
 `InstrumentSpec` that was in force, not today's. A multiplier corrected after the fact silently
-re-prices history. The checkpoint must carry the instrument spec version it was computed under.
+re-prices history. Carrying the spec version in the record would fix it; D1 decided against a spec
+version for v1, so this is an accepted limitation rather than an oversight, and reinterpretation
+stays undetectable until that decision changes.
 
-**6. Pruning needs a stronger guarantee than the boundary gives.** A boundary stops *replay* from
-re-delivering an old execution; it does nothing about a **live adapter** re-delivering one, a broker
-resending a fill from last week, after the id was pruned. So retention cannot be derived from the
-replay horizon alone. It needs either a broker-side guarantee of maximum redelivery age, or
-durable dedup outside the pruning window (an execution-id ledger with its own retention), or an
-explicit accepted risk. Naming a horizon without one of those is a guess dressed as a policy.
+**5. Pruning is safe only with a recorded watermark.** The applied-id set spans the boundary to now,
+so it does not grow without limit. But dropping ids removes the ability to distinguish "never
+applied" from "applied and forgotten", and a boundary constrains only *replay*: it does nothing
+about a **live adapter** redelivering an execution from last week, after its id was pruned. So the
+record must carry the point before which ids were pruned, and an event that is both unknown to the
+set and behind that watermark must be rejected and raised rather than applied, because at that point
+the system genuinely cannot tell. The horizon itself follows from the broker's maximum redelivery
+and trade-correction window, and the value used must be stored in the record so a reader knows what
+the set covers. Naming a horizon without the watermark is a guess dressed as a policy.
 
-**The unbounded-set problem remains**, and these interact: `appliedExecutionIds` grows forever, and
-the obvious fix (prune by horizon) is exactly what item 6 says is unsafe on its own.
-
-**What pins it.** A recovery-equivalence test: process a sequence, checkpoint mid-way, restore, replay
-the remainder, and assert the final state is **identical** to uninterrupted processing, including
-cumulative totals and the reconciliation residual. Plus a redelivery test across the restore
-boundary, and a same-millisecond multi-fill test.
+**What pins it.** A recovery-equivalence test: process a sequence, capture mid-way, restore, replay
+the remainder from the recorded offset, and assert the final state is **identical** to uninterrupted
+processing, including cumulative totals and the reconciliation residual. Plus a redelivery test
+across the restore boundary, a same-millisecond multi-fill test, a late-arriving fill whose event
+time precedes records already journalled, and a pre-watermark unknown id, which must be rejected
+rather than applied.
 
 ---
 

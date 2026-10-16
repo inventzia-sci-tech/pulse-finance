@@ -539,7 +539,7 @@ has a written answer, because each one reaches into both the schemas and the ari
 | ~~D1~~ | **DECIDED.** `InstrumentSpec` beside the events; quantity scale honoured by the kernel but capped at what the wire format carries; currency on the spec alone, enforced. No spec version in v1, which leaves D4's versioning item unmet by design. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
 | ~~D2~~ | **DECIDED.** Exact addition; division at scale 12 `HALF_EVEN`; persisted 12. Money stays a bare decimal with currency on the spec. Presentation and settlement rounding are explicitly out of scope for v1, and the `DECIMAL(38,12)` ceiling is recorded rather than enforced. | Settled and implemented. |
 | ~~D3~~ | **DECIDED.** Five terms, the fifth being a corporate-action basis adjustment, checked at runtime after every mutation (the residual is mark-independent). A ratio split needs no fifth term and has no input yet. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
-| D4 | **PARTLY DECIDED.** D4a: one mandatory event id across all four inputs, one shared set, accounting identity on the checkpoint. D4c: the checkpoint is a plain JSON **file**, one per manager, temp-then-rename, not SQL and not a datum. D4b (replay boundary) and D4d (retention) remain open, as does the untracked/blacklist lifecycle. | D4b blocks recovery correctness. |
+| D4 | **PARTLY DECIDED.** D4a: one mandatory event id across all four inputs, one shared set, accounting identity on the checkpoint. D4c: the checkpoint is a plain JSON **file**, one per manager, temp-then-rename, not SQL and not a datum. The boundary is an offset into an append-only journal of every position-affecting event, fills and corporate actions alike, not a timestamp. D4b (atomic capture of state and offset, and the journal's durability) and D4d (the dedup watermark) remain open, as does the untracked/blacklist lifecycle. | D4b blocks recovery correctness. |
 | D5 | **Strategy contract**: do strategies read manager state synchronously, or react to published position-update events? | Actor priority (which exists) orders *invocation*, not delivery of derived events; the two contracts need different tests. |
 
 ### Superseded statements in the review below
@@ -837,19 +837,13 @@ and only then an assertion over it. See recommendation 5.
 - **File-based state recovery** (`posManagerStateFromFiles`, `setOverrideLoadStateToCustomFile`, EOD
   state files).
 
-  comment, 2026-10-16: **this bullet was wrong and is retracted.** It originally said that
-  re-homing recovery onto pulse-beacon's SQL sink and run recording was "the largest architectural
-  win available in this package". It is not a win at all. A checkpoint is a small record, written
-  periodically by one owner, read once at startup and never queried; that profile needs a durable
-  keyed write, not a relational database. The old system's choice of a **file** was right.
-
-  What was actually wrong with the old mechanism was the *record* and the *write*, not the store:
-  the file carried no applied-event ids and no replay boundary, so it could restore numbers but
-  could neither prevent double-application on restart nor know where to resume, and it was written
-  in place (`flush()` then `close()`), so a crash during the write lost the state outright. It was
-  a state dump, not a checkpoint. See D4 in `docs/spec-accounting-decisions.md`.
-
-  comment: SQL and run recording supply persistence, not a complete checkpoint/recovery protocol.
+  comment: the store was right and stays a file. A checkpoint is a small record, written
+  periodically by one owner, read once at startup and never queried, which needs a durable keyed
+  write rather than a database. What was wrong was the *record* and the *write*: the file carried no
+  applied-event ids and no replay boundary, so it could restore numbers but could neither prevent
+  double-application on restart nor know where to resume, and it was written in place (`flush()`
+  then `close()`), so a crash during the write lost the state outright. It was a state dump, not a
+  checkpoint. See D4 in `docs/spec-accounting-decisions.md`.
   Define the accounting identity (account/book/strategy/instrument as applicable), execution and fee
   identities for deduplication, the precise input boundary included in each checkpoint, and where
   replay resumes. Several fills may share a timestamp, so timestamps alone cannot identify that
@@ -1024,7 +1018,7 @@ them came from a requirement. Each was a mechanism inferred early and then defen
 **1. That the checkpoint belonged in SQL.** Nobody asked for a database. The assumption arrived on
 its own and then shaped everything downstream: because `StorageMapping` maps scalars and refuses
 collections, the applied-event id set looked unpersistable, and "collections cannot be persisted by
-the scalar SQL mapper" was written down as one of six things blocking the recovery protocol. It was
+the scalar SQL mapper" was written down as one of the things blocking the recovery protocol. It was
 not a property of the problem. It was a property of a store nobody had chosen. The same assumption
 made the checkpoint a *datum*, which it is not: a datum is published to consumers, while a
 checkpoint is read by exactly one process, its own, at startup. The question that dissolved it was
