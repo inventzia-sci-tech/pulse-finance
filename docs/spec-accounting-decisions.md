@@ -255,6 +255,82 @@ applied `(eventTime, sequence)` per subscribed topic; replay resumes strictly af
 
 **Still to add**: the per-topic `(eventTime, sequence)` boundary, and the triple identity.
 
+### D4c: the checkpoint is a file. DECIDED
+
+**A plain JSON file, written temp-then-rename. Not SQL, and not a datum type.**
+
+The original framing asked how to fit a set of ids into a scalar SQL column. That question should
+never have been asked: it followed from assuming the checkpoint was a datum persisted through
+`StorageMapping`, and nothing justified that assumption.
+
+**What a checkpoint actually is:** one small record per owner, written periodically by a single
+writer, read once at startup, never queried analytically, never shared between processes. That
+profile wants a durable keyed write. A relational database buys nothing for it, and the entire
+difficulty of this item, `StorageMapping` refusing collections, is a property of **the SQL mapper**
+rather than of persistence. JSON stores a set of strings as an array.
+
+This also restores a distinction already made in `spec-position-state.md` and then drifted from:
+the **published view** and the **recovery record** are different artifacts. `PositionState` is the
+view, and it may well go to SQL for history. A checkpoint is not an event anyone subscribes to, so
+treating it as a datum was what dragged the mapper in.
+
+**The old system had the right store.** It wrote CSV state files per strategy. What was wrong was
+the record and the write, not the storage:
+
+| | Old CSV | This design |
+|---|---|---|
+| **Applied event ids** | absent | present |
+| **Replay boundary** | absent | present |
+| Opening baseline | absent | present |
+| Atomicity | written in place (`flush()`, `close()`), so a crash mid-write lost the state outright | temp-then-rename: the old checkpoint or the new one, never a torn one |
+| Values | float-corrupted before being written | exact decimal |
+| View and recovery record | one `PositionState` type for both, which is *why* it lacked recovery fields | separated |
+| Format | `split(",")`, no escaping, and no way to represent a set at all | JSON |
+
+The first two rows are the point: the old file could restore numbers but could neither prevent
+double-application on restart nor say where to resume. It was a **state dump, not a checkpoint**.
+
+Note the last row: `split(",")` cannot hold a set of ids without inventing a nested delimiter, so
+the old design would have met this same item the moment it tried to store dedup state. The problem
+was never SQL-specific.
+
+**Consequences.** D4b's "capture state and boundary atomically" becomes write-temp-then-rename,
+which for a single writer is simpler and more obviously correct than a database transaction. D4d
+still matters, but a file tolerates a megabyte of ids where a column would not, so it stops being
+urgent. Versioning is a `version` field checked on read, with no generated-schema machinery.
+
+**One file per manager, not per tracker**, so that checkpointing many trackers together is one
+atomic rename. A file per tracker would lose cross-tracker atomicity, which is the one thing a
+database would otherwise have given us.
+
+### Untracked positions: the blacklist is a lifecycle state, not a file split
+
+The old system kept a **second** state file per strategy for "blacklisted" securities. That is not
+an artefact of file layout; it is a real requirement, and it shapes the checkpoint.
+
+A security becomes untracked when it is delisted, or changes ticker and the new one is not in the
+followed universe. The position still exists and its accounting must keep marching forward, but it
+**cannot be marked live**: there is no current price to mark against. The state is **reversible**: if
+the security is relisted or returns to the followed universe, it is un-blacklisted and resumes
+normal marking.
+
+What that means here:
+
+- A tracker needs a **markable** flag, or equivalently a recorded reason it cannot be marked. Its
+  cumulative totals and position stay valid; only mark-dependent figures are unavailable.
+- Mark-dependent figures must be reported as **unavailable rather than stale**. The old code used
+  `NaN` as the absent-price sentinel, with commented-out NaN debugging left in the source as
+  evidence of past trouble. A restored manager must not re-report a last-known mark as a live one.
+- The kernel already tolerates this, almost by accident: `mark` is a parameter to each query rather
+  than stored state, so an unmarkable position simply has no caller supplying one. What is missing
+  is somewhere to record *that it is unmarkable and why*, which belongs in the checkpoint.
+- The transition is two-way and must be recorded as an event, not inferred, so a replay reproduces
+  the same blacklisting at the same point.
+
+Open, and now explicitly part of D4b/D4d rather than forgotten: whether an untracked position
+continues to accrue anything at all (fees and cash flows can still arrive on a delisted name), and
+how a final disposition (write-off, cash-in-lieu, delisting proceeds) is represented.
+
 ### D4a: identity and event ids. DECIDED and implemented
 
 **One applied-event id set, and an id is mandatory on every mutation.**
@@ -309,7 +385,7 @@ the arithmetic an identity it never uses.
 | | Decides | Blocks |
 |---|---|---|
 | **D4b** | the replay boundary: stable sequence identity, cross-topic ordering, atomic capture with the snapshot | when a checkpoint is valid |
-| **D4c** | persistence: `StorageMapping` refuses arrays, so the id set cannot be a column | whether a `PositionCheckpoint` schema can be written at all |
+| ~~**D4c**~~ | **DECIDED**: a plain JSON file, not SQL and not a datum. See below. | nothing further |
 | **D4d** | retention: the unbounded id set, and live redelivery after pruning | operational safety |
 
 **Item 5 of the original list is resolved**, not open: D1 decided against an instrument-spec version
@@ -337,10 +413,9 @@ commission billed separately from its fill (`applyFee`) has no id and no dedup, 
 double-charges while the trade beside it correctly deduplicates. `applyFee` needs a fee id and the
 snapshot a second set.
 
-**4. Collections cannot be persisted by the scalar SQL mapper.** `StorageMapping` refuses arrays
-outright, so neither id set can be a column. Options: a child table keyed by the accounting triple;
-a single canonical delimited string (bounded, and a length to declare); or a separate blob store.
-This must be decided before a `PositionCheckpoint` schema can be written at all; it is not a detail.
+**4. ~~Collections cannot be persisted by the scalar SQL mapper.~~ RESOLVED by not using SQL.**
+This item existed only because the checkpoint was assumed to be a datum persisted through
+`StorageMapping`. It is neither. See "D4c: the checkpoint is a file" below.
 
 **5. Instrument metadata and its version.** Reproducing a historical interpretation needs the
 `InstrumentSpec` that was in force, not today's. A multiplier corrected after the fact silently

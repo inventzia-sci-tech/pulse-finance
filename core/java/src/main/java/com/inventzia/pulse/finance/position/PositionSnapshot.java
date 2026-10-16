@@ -20,6 +20,12 @@ import java.util.TreeSet;
 /**
  * Everything needed to restore a {@link PositionTracker} to an exact earlier state.
  *
+ * <p>Persisted as a plain JSON **file**, one per manager, written temp-then-rename: not a datum and
+ * not a SQL row (D4c). That matters here because the mapper that would persist a datum refuses
+ * collections, which would have made {@link #appliedEventIds} unpersistable; a file stores it as an
+ * array. The old system had the right store, a file, and the wrong record: no applied ids, no replay
+ * boundary, and an in-place write that lost the state outright on a crash.
+ *
  * <p>Distinct from "start a new reporting period from a known position", which needs far less and
  * means something different. Restoration must reproduce the tracker <em>including</em> its
  * cumulative totals, its reporting baseline and the execution ids it has already applied - a
@@ -87,7 +93,7 @@ public record PositionSnapshot(BigDecimal cash,
     }
 
     /**
-     * The applied execution ids in a deterministic order, for serialising a checkpoint.
+     * The applied event ids in a deterministic order, for serialising a checkpoint file.
      *
      * <p>Sorted rather than insertion-ordered on purpose: two trackers that applied the same ids in
      * a different order are the same accounting state, and their checkpoints should be identical

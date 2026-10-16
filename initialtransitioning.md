@@ -539,7 +539,7 @@ has a written answer, because each one reaches into both the schemas and the ari
 | ~~D1~~ | **DECIDED.** `InstrumentSpec` beside the events; quantity scale honoured by the kernel but capped at what the wire format carries; currency on the spec alone, enforced. No spec version in v1, which leaves D4's versioning item unmet by design. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
 | ~~D2~~ | **DECIDED.** Exact addition; division at scale 12 `HALF_EVEN`; persisted 12. Money stays a bare decimal with currency on the spec. Presentation and settlement rounding are explicitly out of scope for v1, and the `DECIMAL(38,12)` ceiling is recorded rather than enforced. | Settled and implemented. |
 | ~~D3~~ | **DECIDED.** Five terms, the fifth being a corporate-action basis adjustment, checked at runtime after every mutation (the residual is mark-independent). A ratio split needs no fifth term and has no input yet. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
-| D4 | **PARTLY DECIDED.** D4a settled: one mandatory event id across all four inputs, deduplicated through one shared set, with the accounting identity on the checkpoint rather than the tracker. D4b (replay boundary), D4c (persisting the id set) and D4d (retention) remain open. See `docs/spec-accounting-decisions.md`. | D4c blocks the `PositionCheckpoint` schema; D4b blocks recovery correctness. |
+| D4 | **PARTLY DECIDED.** D4a: one mandatory event id across all four inputs, one shared set, accounting identity on the checkpoint. D4c: the checkpoint is a plain JSON **file**, one per manager, temp-then-rename, not SQL and not a datum. D4b (replay boundary) and D4d (retention) remain open, as does the untracked/blacklist lifecycle. | D4b blocks recovery correctness. |
 | D5 | **Strategy contract**: do strategies read manager state synchronously, or react to published position-update events? | Actor priority (which exists) orders *invocation*, not delivery of derived events; the two contracts need different tests. |
 
 ### Superseded statements in the review below
@@ -835,8 +835,19 @@ and only then an assertion over it. See recommendation 5.
   `getDatumIntId()`** across 11 datum types. Pulse's `onEvent(Topic<P>, P)` is typed per topic, so
   this decomposes into one small handler per subscription, a straight improvement, not a cost.
 - **File-based state recovery** (`posManagerStateFromFiles`, `setOverrideLoadStateToCustomFile`, EOD
-  state files). pulse-beacon now has a SQL sink/source and run recording. Re-homing recovery onto
-  those is the largest architectural win available in this package.
+  state files).
+
+  comment, 2026-10-16: **this bullet was wrong and is retracted.** It originally said that
+  re-homing recovery onto pulse-beacon's SQL sink and run recording was "the largest architectural
+  win available in this package". It is not a win at all. A checkpoint is a small record, written
+  periodically by one owner, read once at startup and never queried; that profile needs a durable
+  keyed write, not a relational database. The old system's choice of a **file** was right.
+
+  What was actually wrong with the old mechanism was the *record* and the *write*, not the store:
+  the file carried no applied-event ids and no replay boundary, so it could restore numbers but
+  could neither prevent double-application on restart nor know where to resume, and it was written
+  in place (`flush()` then `close()`), so a crash during the write lost the state outright. It was
+  a state dump, not a checkpoint. See D4 in `docs/spec-accounting-decisions.md`.
 
   comment: SQL and run recording supply persistence, not a complete checkpoint/recovery protocol.
   Define the accounting identity (account/book/strategy/instrument as applicable), execution and fee

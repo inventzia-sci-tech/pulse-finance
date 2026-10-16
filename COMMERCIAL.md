@@ -10,7 +10,7 @@ binding terms are in `LICENSE-COMMERCIAL.txt`.
 
 The AGPL is a strong copyleft license. If you build a product or service that
 incorporates pulse-finance and is distributed or offered as a network service,
-the AGPL requires you to release your derivative work under the AGPL — source
+the AGPL requires you to release your derivative work under the AGPL, source
 code included. The commercial license removes this obligation.
 
 ## What the commercial license includes

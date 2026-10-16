@@ -560,7 +560,8 @@ public final class PositionTracker {
     /**
      * The signed cost notional of the open position: {@code signedPosition * vwap}, undivided.
      *
-     * <p>The accounting source of truth, and what a checkpoint must carry instead of a VWAP. The
+     * <p>The accounting source of truth, and what a checkpoint file must carry instead of a VWAP.
+     * The
      * old {@code PosPnLTracker} stored exactly this in its {@code posVwap} field and divided only in
      * {@code getUnitVwap()} - a detail worth preserving rather than rediscovering.
      */
@@ -572,6 +573,25 @@ public final class PositionTracker {
      * <p>Zero when flat, <em>without examining the mark</em>: valuing nothing needs no market price,
      * and requiring one would reject a legitimate flat-book valuation.
      */
+    /*
+     * Untracked positions (the old system's "blacklist"). A delisted security, or one whose ticker
+     * moved out of the followed universe, still holds a position whose accounting must march
+     * forward but which cannot be marked live. The state is reversible: if the name returns it is
+     * un-blacklisted and marking resumes.
+     *
+     * This class tolerates that almost by accident, and the accident is worth naming: `mark` is a
+     * parameter to each query rather than stored state, so an unmarkable position simply has no
+     * caller supplying one, and nothing here goes stale. What is missing is anywhere to record
+     * THAT a position is unmarkable and why, which belongs in the checkpoint rather than here, and
+     * a rule for whether fees and cash flows still accrue on a delisted name. Both are open; see
+     * docs/spec-accounting-decisions.md.
+     *
+     * The consequence for callers: a mark-dependent figure on an unmarkable position must be
+     * reported as UNAVAILABLE, never as zero and never as a last-known value re-presented as
+     * current. The old code used NaN as the absent-price sentinel and left commented-out NaN
+     * debugging behind as evidence of the trouble that caused.
+     */
+
     public BigDecimal unrealizedPnl(BigDecimal mark) {
         if (signedPosition.signum() == 0) {
             return BigDecimal.ZERO;

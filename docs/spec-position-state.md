@@ -74,9 +74,15 @@ with it because its baseline was implicitly "start of day" and its fills arrived
 
 - `PositionState`: what the manager publishes for consumers (strategies, dashboards, the PnL
   reporting layer. Rich, human-meaningful, lossy-by-design (a divided VWAP is fine here).
-- `PositionCheckpoint`: a separate schema mirroring `PositionSnapshot`, carrying signed notional,
-  the baseline, the applied-id set and the replay boundary. Written by the recovery path, read by
-  nothing else.
+- `PositionCheckpoint`: a separate **file**, not a schema and not a datum, mirroring
+  `PositionSnapshot` and carrying signed notional, the baseline, the applied-id set and the replay
+  boundary. Written by the recovery path, read by nothing else, one per manager so that
+  checkpointing many trackers is one atomic rename.
+
+  Corrected 2026-10-16: this originally said "schema", which dragged the checkpoint through
+  `StorageMapping` and created a problem (that mapper refuses collections, so the id set could not
+  be a column) that only existed because of the mistake. A checkpoint is not an event anyone
+  subscribes to. See D4c in `spec-accounting-decisions.md`.
 
 Splitting them means neither compromises for the other: the view can carry bid/ask and a rounded
 VWAP without those entering recovery, and the checkpoint can carry an id set without appearing on a
@@ -124,6 +130,21 @@ for one currency. I would still rather not: a field that must agree everywhere i
 stored.
 
 ---
+
+## Untracked positions affect this type too
+
+A delisted security, or one whose ticker changed out of the followed universe, still holds a
+position whose accounting must march forward but which **cannot be marked live**. The old system
+kept such names in a second "blacklist" state file, reversibly: if the name returned, it was
+un-blacklisted.
+
+So `PositionState` needs to express **"this figure is unavailable"** distinctly from "this figure is
+zero", for `markPrice` and for everything derived from it. The legacy type could not: `Money` had no
+absent state and the code used `NaN` as the sentinel. Nullable decimals handle it, which is a point
+in favour of F4's recommendation below, and it extends the question from bid and ask to the mark
+itself.
+
+A restored manager must not re-publish a last-known mark as a live one.
 
 ## Fork F4: bid and ask
 
@@ -194,7 +215,7 @@ happen regardless, because the legacy names misdescribe the legacy values.
 |---|---|
 | **F1–F4 confirmed** | each changes the field set |
 | **D2** | fixes the decimal scales and whether `positionVwap` can be published at all without a rounding policy |
-| **D4** | decides whether `PositionCheckpoint` is a separate schema, and what it carries |
+| **D4** | decides what the `PositionCheckpoint` **file** carries, and whether an untracked position needs a field here |
 | enum support in pulse-data | not blocking: `positionPoint` ships as a string code, as `Position` already does |
 
 Once F1–F4 and D2/D4 are settled, the YAML, the generated bindings, the conversion contract on the
