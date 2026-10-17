@@ -539,7 +539,7 @@ has a written answer, because each one reaches into both the schemas and the ari
 | ~~D1~~ | **DECIDED.** `InstrumentSpec` beside the events; quantity scale honoured by the kernel but capped at what the wire format carries; currency on the spec alone, enforced. No spec version in v1, which leaves D4's versioning item unmet by design. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
 | ~~D2~~ | **DECIDED.** Exact addition; division at scale 12 `HALF_EVEN`; persisted 12. Money stays a bare decimal with currency on the spec. Presentation and settlement rounding are explicitly out of scope for v1, and the `DECIMAL(38,12)` ceiling is recorded rather than enforced. | Settled and implemented. |
 | ~~D3~~ | **DECIDED.** Five terms, the fifth being a corporate-action basis adjustment, checked at runtime after every mutation (the residual is mark-independent). A ratio split needs no fifth term and has no input yet. See `docs/spec-accounting-decisions.md`. | Settled and implemented. |
-| D4 | **PARTLY DECIDED.** D4a: one mandatory event id across all four inputs, one shared set, accounting identity on the checkpoint. D4c: the checkpoint is a plain JSON **file**, one per manager, temp-then-rename, not SQL and not a datum. The boundary is an offset into an append-only journal of every position-affecting event, fills and corporate actions alike, not a timestamp. D4b (atomic capture of state and offset, and the journal's durability) and D4d (the dedup watermark) remain open, as does the untracked/blacklist lifecycle. | D4b blocks recovery correctness. |
+| D4 | **PARTLY DECIDED.** D4a: one mandatory event id across all four inputs, one shared set, accounting identity on the checkpoint. D4c: the checkpoint is a plain JSON **file**, one per manager, temp-then-rename, not SQL and not a datum. The boundary is an offset into an append-only journal of every position-affecting event, fills and corporate actions alike, not a timestamp. D4b (the journal's write order and identity, and coherent capture of state with position) and D4d (bounding retention, where v1 keeps every id) remain open, as does the untracked/blacklist lifecycle. | D4b blocks recovery correctness. |
 | D5 | **Strategy contract**: do strategies read manager state synchronously, or react to published position-update events? | Actor priority (which exists) orders *invocation*, not delivery of derived events; the two contracts need different tests. |
 
 ### Superseded statements in the review below
@@ -1036,13 +1036,21 @@ a time-filtered reader skips it as "before the window" and the fill is lost with
 ever arrived (`JsonlReaderGateway.java:108-110`). A position in the journal has none of these
 properties. It is single, monotone by construction, and exact.
 
-**3. That the applied-id set was unbounded, and that bounding it was merely an operational
-concern.** The set only ever has to span the checkpoint boundary to now; everything before it is
-already folded into the cumulative totals, so unboundedness was never real. But the reverse
-assumption, that pruning is therefore harmless housekeeping, is also wrong: once ids are dropped the
-set can no longer distinguish "never applied" from "applied and forgotten", so a resent fill from
-before the boundary re-applies and double counts, leaving the books internally consistent and simply
-wrong. Pruning needs a recorded watermark or the set lies about what it has seen.
+**3. That a checkpoint bounds duplicate history.** This one took two attempts, and the second was
+also wrong, in the opposite direction. The first assumption was that the applied-id set grows
+without limit and that trimming it is operational housekeeping. The correction overshot: it claimed
+the set only ever has to span the checkpoint boundary to now, since everything earlier is folded
+into the cumulative totals. That conflates two different things. Folding an event's financial
+effect into the totals preserves the *numbers*; it does not preserve the ability to recognise that
+event if it arrives again. Replay is bounded by the offset; redelivery is bounded by nothing the
+checkpoint knows.
+
+A watermark was then proposed to close the gap, and cannot, because classifying an arriving event
+against a watermark requires knowing its age, and a redelivered old execution **acquires a new
+journal position**. Its offset is evidence about when it was recorded, not about when it happened.
+Bounded retention needs a property of the event or its source: a source sequence, a stated
+redelivery contract, or a durable dedup mechanism of its own. Until then the set is kept whole, and
+that is a decision rather than a deferral.
 
 **The frame that replaces all three.** The state at any moment is a status line plus the events
 after it that affect the position. That is the entire protocol. Everything else follows from
@@ -1050,10 +1058,18 @@ requiring two things of it: both halves must be durable, and the join between th
 The join is what the three wrong turns kept obscuring. An offset into the journal, captured in the
 same transition that produces the status line, is an exact join. A timestamp is not.
 
+Two further distinctions are easy to lose here, and were lost at least once each. Making the
+checkpoint's *replacement* atomic, by writing a temporary file and renaming it, is a guarantee about
+what a reader can observe; it says nothing about whether the saved state and the saved position
+agree with each other. And an offset *preserves* an order rather than establishing one: if the
+journal is not written in the order the manager applied events, replay reconstructs a different
+computation from sound records at sound offsets.
+
 **The pattern worth naming.** In all three cases a mechanism was inferred before the requirement was
 stated, and the subsequent design went into defending the inferred mechanism's weaknesses rather
-than into the requirement. The six-item list of things "still unspecified" was, on inspection,
-partly a list of consequences of an unexamined choice of store.
+than into the requirement. The list of things "still unspecified" was, on inspection, partly a list
+of consequences of an unexamined choice of store. Twice the correction itself overshot, which is the
+second half of the pattern: a mechanism discarded tends to take some true constraint down with it.
 
 ## Position-affecting events beyond trades: corporate actions
 
@@ -1078,14 +1094,17 @@ adjustment and returns the neutral element for the other kind. One generic datum
 defaults is the same idea, made concrete rather than abstract. Only `Split` was ever implemented
 there, which matches the recollection that the fuller set lived in a version not on this disk.
 
-Five points to settle when this is built. They are recorded now because four of them touch
+Seven points to settle when this is built. They are recorded now because most of them touch
 decisions already taken.
 
-**1. Carry the ratio, not a pre-divided multiplier.** A three-for-one split as a decimal multiplier
-is 0.333333333333, which violates the kernel's first standing rule, that any new division must be
-either exact or cancelling. The old `Split` already avoids this by keeping the ratio as two numbers
-and dividing only at the point of use. Carry `preUnit` and `aftUnit` as integers and apply them as a
-multiply followed by a divide, so the division cancels and no precision is invented.
+**1. Carry the ratio, not a pre-divided multiplier.** A three-for-one split multiplies the quantity
+by exactly `3`, so it is the *price* side and the reverse direction that are inexact: the matching
+price factor is one third, and a one-for-three reverse split takes the quantity to a third as well.
+A single decimal multiplier therefore cannot be relied on to be exact, and an inexact one violates
+the kernel's first standing rule, that any new division must be either exact or cancelling. The old
+`Split` keeps the ratio as two numbers and divides only at the point of use. Carry `preUnit` and
+`aftUnit` as integers and apply them as a multiply followed by a divide, so the division cancels and
+no precision is invented.
 
 **2. A split and a share dividend are pure quantity transforms, and the kernel is already shaped for
 them.** Because signed notional rather than VWAP is the source of truth, neither action touches
@@ -1102,21 +1121,58 @@ consequences and it should be made explicitly rather than by picking whichever e
 exists. The old class carried `getTaxPercent` and `isVulontary`, so withholding and voluntary
 elections were in view even though neither is in scope for a first version.
 
-**4. The identity rules from D4a apply unchanged, with one addition.** A corporate action needs a
-mandatory event id like every other mutation, or a replayed split multiplies the position twice.
-The addition is that corporate actions are announced, then revised, then sometimes cancelled, so the
-id must be stable across revisions and a revision must arrive as a new superseding event rather than
-as an edit to a past one. Note also that three times are in play: ex date, record date and the time
-the event reached the engine. Only the last orders the replay, for the same reason as in wrong turn
-2 above; ex date is data about the action, not a position in the stream.
+**4. Two identities, not one.** A corporate action needs a mandatory event id like every other
+mutation, or a replayed split multiplies the position twice. It also needs to be recognisable across
+revisions, since actions are announced, then revised, then sometimes cancelled. Those are different
+jobs and a single id cannot do both: the kernel deduplicates by ignoring any id it has already
+applied, so a revision carrying the same stable id as the original would be silently discarded,
+which is precisely the opposite of what a revision must do.
 
-**5. A delisting is a corporate action, and it is the event that makes a position unmarkable.** This
+So carry both. A **`corporateActionId`** is stable across the whole life of the action and is what
+groups an original with its revisions and its cancellation. A separate **event id** is unique and
+immutable per message, including each revision, and is what the kernel deduplicates on. A revision
+is a new event that **supersedes** a named earlier one, carrying an explicit reference to it rather
+than reusing its identity, and the superseded event stays in the journal because it is what the
+earlier state was computed from.
+
+Three times are also in play: ex date, record date and the time the event reached the engine. Only
+the last orders the replay, for the same reason as in wrong turn 2 above; ex date is data about the
+action, not a position in the stream.
+
+**5. The three factors cannot express a basis transfer, which is the one corporate action already
+implemented.** A spin-off moves cost basis to a *different instrument* without changing quantity or
+cash, which is exactly what `applyBasisAdjustment` does and what the fifth term of the
+reconciliation identity exists for. A share multiplier, a share addend and a cash addend describe
+none of it: each acts within one instrument, while a basis transfer names two and must balance
+across them. So the initial scope must go one way or the other, explicitly. Either the first version
+is narrowed to splits, share dividends and cash dividends, and basis transfers stay a separate input
+as they are today, or the datum carries the transfer and the instruments it moves basis between.
+The second is the better shape and the larger job.
+
+Whichever is chosen, a cross-instrument action is **one manager transition, not two**. Removing
+basis from one tracker and adding it to another are halves of a single event, and a checkpoint taken
+between them describes a portfolio that never existed. This is why the checkpoint is one file per
+manager rather than one per tracker, and it is the first real case that demands it.
+
+**6. Late events across an ex-date need a stated interpretation rule.** Preserving the order the
+manager applied events reproduces the original computation exactly, which is what recovery requires,
+but reproducing a computation is not the same as that computation having been right. A fill that
+arrives after a split has been applied, yet executed before the ex-date, is quoted in pre-split
+quantities and prices. Applying it in arrival order multiplies it by the wrong basis. The rule has
+to be written down: either such a fill is converted to post-split terms on the way in, by its own
+execution time against the action's ex-date, or it is rejected for manual handling. What it must not
+be is applied silently, because the books stay internally consistent either way and the error is
+invisible afterwards. Recovery fidelity and arithmetic correctness are separate properties, and the
+journal gives the first one only.
+
+**7. A delisting is a corporate action, and it is the event that makes a position unmarkable.** This
 connects the generic datum to the blacklist lifecycle: the transition into "untracked" should arrive
 as an event with an id, be recorded in the checkpoint, and be reversible by a later event if the name
 returns. That is the recorded two-way transition the blacklist section asks for, and corporate
 actions are where it comes from.
 
-Scope note: the proposal is one generic datum with three corrective factors and a description,
-validated at application level, and explicitly not a taxonomy of every corporate action. Voluntary
-actions, elections, withholding tax and fractional-share remainders are out of scope for a first
-version and are named here only so that their absence is a decision.
+Scope note: the proposal is one generic datum with a description, the three corrective factors and
+whatever point 5 settles about basis transfers, validated at application level, and explicitly not a
+taxonomy of every corporate action. Voluntary actions, elections, withholding tax and
+fractional-share remainders are out of scope for a first version and are named here only so that
+their absence is a decision.

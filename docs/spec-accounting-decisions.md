@@ -255,11 +255,14 @@ implicit dependence on topic naming.
 **Execution identity: the venue's execution id**, required for deduplication. A fill without one
 cannot be deduplicated and must be rejected rather than accepted hopefully. **Fee identity** is
 separate: a commission billed apart from its fill needs its own id, or a replayed fee double-charges
-while the trade correctly deduplicates.
+while the trade correctly deduplicates. D4a settled this by making an id mandatory on every mutating
+input and keeping one shared set, so a fee, a cash flow and a basis adjustment each carry one.
 
-**Replay boundary: `(eventTime, sequence)`, never a timestamp alone.** Several fills can share a
-millisecond, so a timestamp cannot say which of them was included. The checkpoint records the last
-applied `(eventTime, sequence)` per subscribed topic; replay resumes strictly after it.
+**Replay boundary: the last applied journal position, never a timestamp.** Several fills can share a
+millisecond, so a timestamp cannot say which of them was included. The checkpoint records the
+position in the journal of the last event the manager applied, and replay resumes strictly after it.
+The journal must be written in the order the manager applies events, because an offset preserves an
+order, it does not establish one.
 
 **Checkpoint contents**: `PositionSnapshot` already carries the accounting half:
 
@@ -271,7 +274,7 @@ applied `(eventTime, sequence)` per subscribed topic; replay resumes strictly af
 | `multiplier` | D1 |
 | `appliedExecutionIds` | without these, the first replayed fill after recovery is counted twice |
 
-**Still to add**: the per-topic `(eventTime, sequence)` boundary, and the triple identity.
+**Still to add**: the last-applied journal position, and the triple identity.
 
 ### D4c: the checkpoint is a file. DECIDED
 
@@ -306,9 +309,17 @@ Note the last row: `split(",")` cannot hold a set of ids without inventing a nes
 the old format would have blocked dedup state as surely as a scalar column would. Representing a set
 is the requirement; JSON is the cheapest format that meets it.
 
-**Consequences.** D4b's "capture state and boundary atomically" becomes write-temp-then-rename,
-which for a single writer is simpler and more obviously correct than a database transaction. D4d
-still matters for correctness, but not for size: a file holds a large id set comfortably. Versioning is a `version` field checked on read, with no generated-schema machinery.
+**Consequences.** Versioning is a `version` field checked on read, with no generated-schema
+machinery. D4d still matters for correctness, but not for size: a file holds a large id set
+comfortably.
+
+**What temp-then-rename does and does not give.** It makes the *replacement* atomic, so no reader
+ever sees a half-written checkpoint and a crash leaves either the old file or the new one. That is
+not the same guarantee as the saved state corresponding to its saved position, and D4b's "capture
+state and boundary atomically" must not be read as satisfied by the rename. The two are independent:
+a coherent pair can be written non-atomically and torn, and a torn pair can be installed perfectly
+atomically. Both are required, and the capture one belongs to the protocol in D4b, not to the file
+format.
 
 **One file per manager, not per tracker**, so that checkpointing many trackers together is one
 atomic rename. A file per tracker would lose cross-tracker atomicity, which is the one thing a
@@ -395,10 +406,22 @@ the arithmetic an identity it never uses.
 
 | | Decides | Blocks |
 |---|---|---|
-| **D4b** | the replay boundary: the journal offset, and its atomic capture with the status line | when a checkpoint is valid |
-| **D4d** | retention: the dedup watermark, and redelivery from before it | operational safety |
+| **D4b** | the replay boundary: the journal's write order and identity, and coherent capture of state with position | when a checkpoint is valid |
+| **D4d** | retention: every id kept in v1; bounding it needs a source sequence or a redelivery contract | operational safety |
 
-### D4 is not yet a complete protocol: five things still unspecified
+### D4 is not yet a complete protocol: four things still unspecified
+
+The recovery protocol itself, to be specified against the points below:
+
+1. Journal every input in the order the manager applies it.
+2. Capture an immutable snapshot of the manager together with the journal position of the last
+   event it applied.
+3. Publish that checkpoint only once the referenced journal prefix is durable.
+4. On recovery, restore the snapshot and replay strictly after the recorded position.
+
+Grouped journal writes are compatible with this. The requirement is not one fsync per record but a
+**defined durable boundary**, reached before those events are acknowledged or referenced by a
+checkpoint.
 
 The above fixes the identity and the status line's accounting half. These remain open, and each can
 silently break recovery:
@@ -406,7 +429,21 @@ silently break recovery:
 **1. The journal itself, and the offset that indexes it.** The boundary is a position in an
 append-only journal of every position-affecting event, captured as an offset rather than as a time.
 An offset is single and monotone by construction, so it needs no cross-topic ordering rule and no
-reproducible sequence counter. Three things are missing before it can be used. There is no datum
+reproducible sequence counter.
+
+That is a property of the *index*, not of the data. An offset **preserves** an order; it does not
+establish the right one. The journal must therefore record events in the order the manager actually
+applied them, which makes the write a step of the manager's own transition rather than an
+independent subscriber's side effect. Recording arrival order and then replaying through an
+event-time sorter is a different computation and can produce a different state from the run being
+recovered, even though every record is present and the offsets are sound.
+
+Still unspecified, and each needed before the journal can be relied on: **journal identity and
+generation**, so a checkpoint's offset cannot be read against a different or recycled journal;
+**rotation**, so the boundary survives the file it points into being closed; **partial-tail
+handling**, since the last record after a crash may be truncated and must be discarded rather than
+parsed; and **checkpoint durability** itself, which is ordered after the journal prefix it
+references and not before. Three further things are missing before any of it can be exercised. There is no datum
 type for a fill, so nothing is journalled today. Beacon's `JsonlWriterGateway` flushes every 100
 events and never calls fsync, so the crash being recovered from loses up to 100 records, and its
 default `TRUNCATE_EXISTING` would delete the journal on restart; a journal needs flush-per-record,
@@ -414,39 +451,48 @@ a real fsync and append-only opening. And the journal is not only fills: a split
 the position with no trade, so corporate actions belong in the same stream, or replay across an
 ex-date rebuilds the wrong state while staying internally consistent.
 
-**2. Atomic capture of accounting state and offset together.** The status line and the offset are
-read at different instants unless something makes them one write. A capture taken after event *n*
-but recording offset *n-1* replays *n* twice; the reverse loses it. Capture must be a single
-transition in the dispatch loop, and the file write atomic with respect to it, which temp-then-rename
-gives.
+**2. Coherent capture of accounting state and offset together.** The status line and the offset are
+read at different instants unless something makes them one observation. A capture taken after event
+*n* but recording offset *n-1* replays *n* twice; the reverse loses it. The snapshot must be taken
+as one immutable value at a point where no mutation is in flight, carrying the position of the last
+event applied *into that value*.
 
-**3. Applied fee ids, not only execution ids.** The status line carries `appliedExecutionIds` only. A
-commission billed separately from its fill (`applyFee`) has no id and no dedup, so a replayed fee
-double-charges while the trade beside it correctly deduplicates. `applyFee` needs a fee id and the
-record a second set.
+Temp-then-rename does not supply this. It makes the replacement atomic, which is a guarantee about
+what a reader can observe, not about whether the two halves agree. Nor does ordering alone: the
+checkpoint must additionally be published only after the journal prefix it references is durable, or
+recovery can restore a state that refers forward to events the journal no longer contains.
 
-**4. Instrument metadata and its version.** Reproducing a historical interpretation needs the
+**3. Instrument metadata and its version.** Reproducing a historical interpretation needs the
 `InstrumentSpec` that was in force, not today's. A multiplier corrected after the fact silently
 re-prices history. Carrying the spec version in the record would fix it; D1 decided against a spec
 version for v1, so this is an accepted limitation rather than an oversight, and reinterpretation
 stays undetectable until that decision changes.
 
-**5. Pruning is safe only with a recorded watermark.** The applied-id set spans the boundary to now,
-so it does not grow without limit. But dropping ids removes the ability to distinguish "never
-applied" from "applied and forgotten", and a boundary constrains only *replay*: it does nothing
-about a **live adapter** redelivering an execution from last week, after its id was pruned. So the
-record must carry the point before which ids were pruned, and an event that is both unknown to the
-set and behind that watermark must be rejected and raised rather than applied, because at that point
-the system genuinely cannot tell. The horizon itself follows from the broker's maximum redelivery
-and trade-correction window, and the value used must be stored in the record so a reader knows what
-the set covers. Naming a horizon without the watermark is a guess dressed as a policy.
+**4. Retention: for v1, keep every id.** A checkpoint does not bound duplicate history. Folding an
+event's financial effect into the cumulative totals preserves the *numbers*; it does not preserve
+the ability to recognise that event if it arrives again. The two are independent, so "the id set
+only needs to span the boundary to now" is false as a general claim: it holds for replay, which is
+bounded by the offset, and not for redelivery, which is not bounded by anything the checkpoint
+knows.
+
+A watermark does not rescue it on its own, because a watermark can only help if an arriving event
+can be classified against it, and a redelivered old execution **acquires a new journal position**.
+Its offset therefore says nothing about its age, and the only thing that could is a property of the
+event or its source.
+
+So bounded retention requires one of: a source sequence that makes an event's age decidable, a
+stated redelivery contract from the venue or broker bounding how old a resend can be, or a durable
+deduplication mechanism outside the pruning window with its own retention. Absent one of those,
+**retaining every id without pruning is the defensible v1 position**: a file holds a large set
+comfortably, and the cost of growth is operational while the cost of a silent double count is not.
+Pruning becomes a decision when one of the three is available, not before.
 
 **What pins it.** A recovery-equivalence test: process a sequence, capture mid-way, restore, replay
 the remainder from the recorded offset, and assert the final state is **identical** to uninterrupted
 processing, including cumulative totals and the reconciliation residual. Plus a redelivery test
 across the restore boundary, a same-millisecond multi-fill test, a late-arriving fill whose event
-time precedes records already journalled, and a pre-watermark unknown id, which must be rejected
-rather than applied.
+time precedes records already journalled, and a journal whose write order differs from application
+order, which must be detected rather than silently replayed into a different state.
 
 ---
 
@@ -482,8 +528,8 @@ rather than assumed. Plus the same test with several events at one timestamp.
 |---|---|---|
 | D1 | `InstrumentSpec` beside the events; whole-unit quantities in v1 | none (multiplier is already a constructor argument) |
 | D2 | exact addition; division at scale 12 `HALF_EVEN`; persisted 12; presentation per-currency | **Implemented**: scale-12 division and notional-based PnL; policy confirmation and persistence verification remain open |
-| D3 | the four-term identity | none (implemented and enforced) |
-| D4 | triple identity; execution + fee ids; `(eventTime, sequence)` boundary | **yes**, and six items remain unspecified; not yet a protocol |
+| D3 | the five-term identity, the fifth being the corporate-action basis adjustment | none (implemented and enforced) |
+| D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file | **yes**, partly implemented; the journal does not exist and four items remain unspecified, so not yet a protocol |
 | D5 | event-driven; synchronous read is an unguaranteed convenience | none yet (actor wrapper does not exist) |
 
 D2 and D4 are the two that block `PositionState`, because they decide its scales and whether it is a

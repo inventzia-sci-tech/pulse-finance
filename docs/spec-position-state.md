@@ -63,7 +63,7 @@ D4's checkpoint requirements, it cannot actually do the second job:
 | `cumulativeExternalCashFlow` | yes (`cumulCashPaidRcvd`) |
 | **`openingEquity`, `openingUnrealizedPnl`** | **no** |
 | **`appliedExecutionIds`** | **no** |
-| **replay boundary `(eventTime, sequence)`** | **no** |
+| **replay boundary: the last applied journal position** | **no** |
 | `multiplier` | no (the old system had no multiplier at all) |
 
 So restoring from a `PositionState` silently resets the reporting baseline to zero and re-admits every
