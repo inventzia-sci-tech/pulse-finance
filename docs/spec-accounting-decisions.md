@@ -270,9 +270,10 @@ order, it does not establish one.
 |---|---|
 | `cash`, `signedPosition`, `signedNotional` | position state; notional rather than VWAP so restoration cannot lose a division |
 | `grossRealizedPnl`, `cumulativeFees`, `cumulativeExternalCashFlow` | cumulative totals |
+| `cumulativeAdjustment` | the fifth term, monetary (notional removed x multiplier), without which a restored tracker fails the identity by exactly the transferred amount |
 | `openingEquity`, `openingUnrealizedPnl` | the reporting baseline |
-| `multiplier` | D1 |
-| `appliedExecutionIds` | without these, the first replayed fill after recovery is counted twice |
+| `instrument` | the whole `InstrumentSpec` (`instrumentId`, `multiplier`, `currency`, `quantityScale`), not the multiplier alone: D1 put currency and quantity scale on the spec and the kernel enforces both |
+| `appliedEventIds` | one set across every mutating input, not executions alone (D4a); without it the first replayed event after recovery is counted twice |
 
 **Still to add**: the last-applied journal position, and the triple identity.
 
@@ -443,11 +444,23 @@ generation**, so a checkpoint's offset cannot be read against a different or rec
 **rotation**, so the boundary survives the file it points into being closed; **partial-tail
 handling**, since the last record after a crash may be truncated and must be discarded rather than
 parsed; and **checkpoint durability** itself, which is ordered after the journal prefix it
-references and not before. Three further things are missing before any of it can be exercised. There is no datum
-type for a fill, so nothing is journalled today. Beacon's `JsonlWriterGateway` flushes every 100
-events and never calls fsync, so the crash being recovered from loses up to 100 records, and its
-default `TRUNCATE_EXISTING` would delete the journal on restart; a journal needs flush-per-record,
-a real fsync and append-only opening. And the journal is not only fills: a split or a dividend moves
+references and not before. Three further things are missing before any of it can be exercised. There is no datum type for a
+fill, so nothing is journalled today.
+
+Beacon's `JsonlWriterGateway` cannot serve as the journal as it stands, but the reason is not its
+batch size. **Flushing is not synchronisation**: `BufferedWriter.flush()` hands bytes to the
+operating system, which is enough to survive the process dying and not enough to survive the host
+or power failing. So the gateway's flush every 100 events bounds only the process-crash case, to
+the unflushed tail, and nothing bounds the host-failure case, because `fsync` is never called at
+all. Quoting a maximum loss of 100 records states a bound the code does not establish.
+
+What is needed is the durable-prefix contract, not a flush per record: the journal must expose a
+position up to which records are **durable**, and no event may be acknowledged, nor referenced by a
+published checkpoint, until that position covers it. Batched synchronisation satisfies this
+perfectly well and is the normal way to make it affordable, since the cost is paid per boundary
+rather than per record. The gateway therefore needs a real `fsync` and a way to report the durable
+position, plus append-only opening: its default `TRUNCATE_EXISTING` would delete the journal on
+restart, which is a separate and more immediate defect. And the journal is not only fills: a split or a dividend moves
 the position with no trade, so corporate actions belong in the same stream, or replay across an
 ex-date rebuilds the wrong state while staying internally consistent.
 

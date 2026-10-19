@@ -561,19 +561,22 @@ Retained for the record, but **not** to be implemented as written:
 
 ### Implementation status
 
-Status refreshed on **2026-10-13** against committed baseline `7e83a58`. Local verification is
-recorded below; remote CI and installed-package acceptance have not been verified in this review.
+Status refreshed on **2026-10-19** against committed baseline `556863c`. Local verification is
+recorded below: **56 Java tests** and **37 Python tests** green. Remote CI has not been observed in
+this review; installed-package acceptance has, under local offline installation.
 
 | Item | State |
 |---|---|
 | Package skeleton | **Done.** `core/java/pom.xml` (`pulse-finance-core` 0.1.0-SNAPSHOT, **release 17** matching pulse-data and pulse-beacon), `position`/`portfolio` packages, Python namespace. |
-| Provider packaging | **Machinery done and live, installation criterion open.** `regen.sh` (+ `--check`), one authoritative pin in `generator.pin`, Python entry point and Java `META-INF/services` both enabled. Discovery is proven from a classpath; from an installed wheel + JAR it is not. |
+| Provider packaging | **Done, and the installation criterion is met.** `regen.sh` (+ `--check`), one authoritative pin in `generator.pin`, Python entry point and Java `META-INF/services` both enabled. Discovery is proven from installed wheels in a clean environment outside the checkout, with a second extension also installed from a wheel: both providers load under a plain `start_jvm()`, exact decimals survive a tagged-JSON round trip, and delivery through the engine is asserted rather than inferred from the codecs. The Java half travels through the generic `inventzia.pulse.jvm_classpath` group in pulse-beacon, so no application touches a classpath. |
 | First schema | **Done.** `Position` v1, confirmed field-by-field with the original author. Generated in both languages, `TYPE_ID` namespace-valid, every field exactly `StorageMapping`-representable. |
-| Shared accounting fixtures | **Done.** `tests/fixtures/position_accounting.json`: repository level, consumed by both test suites, **13 cases / 25 checkpoints**, including a recurring VWAP and a multiplied contract (CL at 1000). |
-| Pure accounting kernel | **Implemented and green; domain-contract confirmation still open.** `PositionTracker`, `TradeOutcome`, `Side`, `PositionSnapshot`: no Beacon, no persistence, no clock. **31 tests pass.** D2's numerical policy is implemented (scale 12 `HALF_EVEN`), and both realized and unrealized PnL are computed from the signed notional rather than a divided VWAP. |
-| CI | **Done.** `contracts`, `generator-pin`, `maven`, and a tag-gated `release` job that sets `PULSE_FINANCE_RELEASE=1`. |
-| `PositionState` schema | **Not written.** Specified in `docs/spec-position-state.md`, pending confirmation and D2/D4. |
-| Remaining events + actor wrapper | **Blocked on D1–D5**, deliberately. Specified in `docs/spec-accounting-decisions.md`. |
+| Shared accounting fixtures | **Done.** `tests/fixtures/position_accounting.json`: repository level, consumed by both test suites, **13 cases / 25 asserted steps**, including a recurring VWAP and a multiplied contract (CL at 1000). Each case also runs as a dynamic test in `PositionTrackerFixtureTest`. |
+| Pure accounting kernel | **Implemented and green; domain-contract confirmation still open.** `PositionTracker`, `InstrumentSpec`, `PositionSnapshot`, `TradeOutcome`, `Side`: no Beacon, no persistence, no clock, importing only `java.math` and `java.util`. **56 tests pass** across `PositionTrackerFixtureTest` (26, of which 13 are the fixture cases), `ReconciliationTest` (10), `EventDeduplicationTest` (8), `InstrumentSpecTest` (7) and `FinanceDatumTypeProviderTest` (5). D2's numerical policy is implemented (scale 12 `HALF_EVEN`); realized and unrealized PnL both come from the signed notional rather than a divided VWAP; an event id is mandatory on every mutating input with one shared set (D4a); and the five-term identity is asserted after every mutation. Every significant guard is mutation-tested. |
+| CI | **Done.** `contracts`, `generator-pin`, `maven`, `installation`, and a tag-gated `release` job that sets `PULSE_FINANCE_RELEASE=1`. The build-guard tests run in `installation`, so a skip cannot pass for a result; the wheel-build backend refuses a jar that is missing, stale against an inputs digest, or present but without the provider registered in its content. |
+| `PositionState` schema | **Not written.** Specified in `docs/spec-position-state.md`, pending confirmation. D2 is settled; it now also needs an "unavailable" representation for mark-dependent figures on an unmarkable position. |
+| Fill and corporate-action datums | **Not written, and they block the journal.** The kernel takes an `eventId` on every mutation that nothing yet produces. See the corporate-actions section for the identity split and the basis-transfer scope question. |
+| Recovery journal and checkpoint | **Specified, not built.** The checkpoint is a file (D4c); the boundary is the last applied journal position. D4b and D4d remain open: see the four unspecified items in `docs/spec-accounting-decisions.md`. |
+| Remaining events + actor wrapper | **Blocked on D5**, deliberately, whose prerequisite is essential-actor failure propagation in pulse-beacon. D1 to D4a and D4c are settled. |
 | Portfolio layer | **Not started.** |
 
 **Version relationship.** Maven `0.1.0-SNAPSHOT` ↔ Python `0.1.0.devN` during development;
@@ -597,7 +600,7 @@ developer.
 | 1 | **High**: D2/D3 specified inconsistent PnL. The realized formula multiplied proceeds but not the removed cost; the unrealized equation read a rounded VWAP back into accounting | Realized is now `( −signedClosedQty × price − costRemoved ) × multiplier`: the multiplier scales the **whole** bracket, because the notional is stored unmultiplied. The earlier form turned a realized 60,000 into **1,558,500** at CL's multiplier of 1000. Unrealized is `( signedPosition × mark − signedNotional ) × multiplier`, exact. The remaining notional is updated by **subtracting the allocated cost**, which is what makes the identity exact when `costRemoved` rounds: the same rounded quantity appears negated in `realized` and in `notionalAfter`, and they cancel. Both implemented, not only specified. Note the original did the unrealized form correctly (`PosPnLTracker:207-208`); the draft was a regression from it. |
 | 2 | **Medium**: legacy `PositionState` mappings were wrong: `posVwap` was described as already divided, and `cumulPnl → cumulativeNetPnl` as a rename | `posVwap` holds the **signed cost notional** (`getUnitVwap()` divides on read at `:459-472`; it accumulates additively at `:331`), so it maps to `signedNotional` unchanged, and `positionVwap` is a *conversion*. `cumulPnl` is `cumulRealzdPnl + _unRealizedPnl` (`:211`) with **fees not subtracted**, so it is gross: it maps to `cumulativeGrossPnl`, and a derived `cumulativeNetPnl` is new. Both corrected in `docs/spec-position-state.md`, with conversions distinguished from renames in a table. |
 | 3 | **Medium**: integral quantities could still exceed `int64` | `requirePublishable` validates the **resulting** position against `Long.MIN_VALUE`/`MAX_VALUE` before any commit, and on opening and restore. Reproduced: `Long.MAX_VALUE` units plus one more is now refused, while a short reaching `Long.MIN_VALUE` is allowed; the range is asymmetric. |
-| 4 | **Medium**: D4 was not a complete protocol | Six unspecified items now named explicitly, each with why it breaks recovery: sequence identity and cross-topic ordering, atomic capture of state with boundary, applied **fee** ids, collection persistence (`StorageMapping` refuses arrays, so neither id set can be a column), instrument-spec versioning, and that a boundary does **not** stop a live adapter redelivering an old execution, so pruning needs a broker guarantee, a durable ledger, or an accepted risk. |
+| 4 | **Medium**: D4 was not a complete protocol | Accepted, and acted on since: D4a, D4c and the boundary are decided, and the items that remain open are enumerated in `docs/spec-accounting-decisions.md` rather than here, so there is one list and it is the current one. |
 | 5 | **Smaller**: `Set.copyOf` does not preserve insertion order, and the release-ref check accepted `release-next` | The false ordering claim is gone; `canonicalExecutionIds()` imposes a sorted order so two trackers that applied the same ids in a different order produce identical checkpoint bytes. The release gate now requires a **full 40-hex commit SHA**: `release-next` and even `v0.4.0` are rejected, because tags and branches can both be moved. |
 
 ### Review of 2026-10-11: findings resolved
@@ -611,6 +614,15 @@ developer.
 | 5 | **Medium**: release CI resolved pulse-data and pulse-beacon at finance's own tag | `PULSE_DATA_REF` / `PULSE_BEACON_REF` are pinned independently; the `generator-pin` job checks out pulse-data at the revision `generator.pin` names; and the release job refuses to publish while either ref still tracks a branch. |
 
 ### Verification
+
+**Local verification on 2026-10-19** (baseline `556863c`):
+
+- Java: `mvn -B -ntp -f core/java/pom.xml test` in the `pulse` conda environment:
+  **56 tests, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS**.
+- Python: `python -m pytest -q tests`: **37 passed, 0 skipped**, the installation tests among them
+  running against wheels installed offline into a clean environment outside the checkout.
+- The installation criterion is **met**: both providers load under a plain `start_jvm()`, exact
+  decimals survive a tagged-JSON round trip, and engine delivery is asserted directly.
 
 **Local verification on 2026-10-13:**
 
@@ -641,43 +653,58 @@ developer.
 That second one also turns an earlier *claim* into an observation: the namespace rule is enforced at
 startup and names the offender, as the datum-ownership decision asserted.
 
-**What remains unverified** is the installation criterion proper, the Java half of discovery is now
-proven from a classpath, but not from an **installed wheel + JAR in a clean environment outside the
-checkout**, which is what the criterion asks for and what the release gate still fails on. The
-Python shadow transliteration remains useful for reasoning about the algorithm, but it is no longer
-the primary evidence; the Java suite is.
+**What remained unverified at that date** was the installation criterion proper: discovery was
+proven from a classpath but not from an installed wheel and JAR in a clean environment outside the
+checkout. That is now closed, as recorded in the 2026-10-19 entry above. What is still unverified
+is remote CI behaviour, which has not been observed in any of these reviews, and publication, which
+waits on a published pulse-beacon carrying `jvm_classpath` discovery. The Python shadow
+transliteration remains useful for reasoning about the algorithm, but it is no longer the primary
+evidence; the Java suite is.
 
 ### Repository inventory
 
+Measured at `556863c`.
+
 | Path | Lines | |
 |---|---|---|
-| `core/java/.../position/PositionTracker.java` | 554 | the accounting kernel |
-| `core/java/.../position/{TradeOutcome,PositionSnapshot,Side}.java` | 189 | case decomposition, restore record, side |
+| `core/java/.../position/PositionTracker.java` | 819 | the accounting kernel |
+| `core/java/.../position/InstrumentSpec.java` | 110 | D1: multiplier, currency, quantity scale |
+| `core/java/.../position/{TradeOutcome,PositionSnapshot,Side}.java` | 200 | case decomposition, restore record, side |
 | `core/java/.../schemas/{Position,FinanceDatumTypeProvider}.java` | 125 | **generated** |
-| `core/java/.../position/PositionTrackerFixtureTest.java` | 457 | 13 fixture cases + 13 unit tests |
+| `core/java/.../position/PositionTrackerFixtureTest.java` | 477 | 13 fixture cases + 13 unit tests |
+| `core/java/.../position/{Reconciliation,EventDeduplication,InstrumentSpec}Test.java` | 433 | identity, dedup, spec guards |
 | `core/java/.../schemas/FinanceDatumTypeProviderTest.java` | 97 | SPI discovery, mutation-tested |
 | `schemas/position.yaml` | 113 | owned here; carries its own conversion contract |
 | `src/inventzia/pulse/finance/schemas/*.py` | 93 | **generated** |
-| `tests/fixtures/position_accounting.json` | 666 | 13 cases / 25 checkpoints, cross-language |
-| `tests/test_{fixtures_consistency,installation}.py` | 329 | identity check + release-gated criterion |
-| `regen.sh`, `generator.pin`, `scripts/check_versions.py` | 252 | build metadata, one authoritative pin |
-| `.github/workflows/ci.yml` | 189 | 4 jobs, release gated |
+| `tests/fixtures/position_accounting.json` | 666 | 13 cases / 25 asserted steps, cross-language |
+| `tests/test_*.py` | 703 | identity check, build guards, installed-wheel acceptance |
+| `regen.sh`, `generator.pin`, `check_versions.py`, `_build_backend.py`, `stage-runtime-jar.sh` | 461 | build metadata, one authoritative pin, jar freshness and content guards |
+| `docs/*.md` | 771 | the three specs |
+| `.github/workflows/ci.yml` | 263 | 5 jobs, release gated |
 
 ### Open
 
-1. **Installation acceptance**: discovery works from a classpath, but the installed wheel + JAR
-   experience is not implemented or verified in a clean environment outside the checkout. The four
-   acceptance tests skip during development and are configured to fail in release mode. A design is
-   proposed in [Proposed design for the installation criterion](#proposed-design-for-the-installation-criterion);
-   it needs a decision, because one of its three changes lands in pulse-beacon.
-2. **D1–D5 confirmation**: the proposals in `docs/spec-accounting-decisions.md` need explicit
-   decisions. Implemented numerical behaviour is evidence for those decisions, not confirmation of
-   the entire contract. D2 still needs supported input scales/magnitudes, settlement semantics and
-   persistence round-trip verification; D4 still has six protocol questions explicitly open.
-3. **PositionState**: the published-view schema is not written. Its spec needs F1–F4 confirmation
-   and settled D2/D4 requirements. PositionCheckpoint remains a separate recovery contract; the
-   existing in-memory PositionSnapshot does not supply a complete durable replay protocol.
-4. **Later integration**: actor wrapper, essential-actor failure propagation in Beacon, portfolio
+1. **Publication, not installation.** The installed wheel and JAR experience is implemented and
+   verified in a clean environment outside the checkout, and the acceptance tests run rather than
+   skip. What remains is that publishing finance requires a published pulse-beacon carrying
+   `jvm_classpath` discovery; development and CI pin a pushed beacon commit and build its wheel, and
+   the `execution` extra's floor must become a real published version, tested through that
+   declaration, before finance is published.
+2. **D5 confirmation, and the open halves of D2 and D4.** D1, D2, D3, D4a and D4c are decided and
+   implemented; D5 is not, and its prerequisite is essential-actor failure propagation in Beacon.
+   D2 still needs supported input scales and magnitudes, settlement semantics and persistence
+   round-trip verification. D4b and D4d remain open, as four protocol items enumerated in
+   `docs/spec-accounting-decisions.md`.
+3. **PositionState**: the published-view schema is not written. Its spec has F1 to F4 confirmed and
+   D2 settled; it now also needs an "unavailable" representation for mark-dependent figures on an
+   unmarkable position. The checkpoint remains a separate recovery contract, a file rather than a
+   schema, and the in-memory `PositionSnapshot` is its accounting half only, not a durable replay
+   protocol.
+
+4. **Fill and corporate-action datums, and the journal.** Neither datum exists, so nothing is
+   journalled and the kernel's mandatory event ids have no producer. These block the recovery
+   protocol more immediately than D4b's open questions do.
+5. **Later integration**: actor wrapper, essential-actor failure propagation in Beacon, portfolio
    layer and the documented generator/packaging improvements. Enum support is optional for the
    initial string-code representation, not a prerequisite for PositionState.
 
@@ -688,11 +715,9 @@ tree was clean at the start of this status refresh; the earlier "nothing committ
 
 Proceed in this order:
 
-1. **Close the installation criterion.** Build and install the distributions in a fresh environment
-   outside the checkout. Prove Python and Java provider discovery and an exact finance-event round
-   trip without Maven, source-tree paths or application-level classpath/registry manipulation.
-   Replace the four placeholders with real tests that pass in release mode. This work can proceed
-   independently of D1–D5.
+1. ~~**Close the installation criterion.**~~ Done: discovery, an exact round trip and engine
+   delivery are all proven from installed wheels in a clean environment, with the acceptance tests
+   running rather than skipping and the build guards enforced in CI's `installation` job.
 2. **Confirm D1–D5.** Record the accepted scope and policies in the accounting spec, distinguishing
    implemented decisions from deferred capabilities. In particular, finish D2's persistence and
    settlement contract and decide D4's sequence scope/order, atomic checkpoint boundary, fee
