@@ -1201,3 +1201,171 @@ whatever point 5 settles about basis transfers, validated at application level, 
 taxonomy of every corporate action. Voluntary actions, elections, withholding tax and
 fractional-share remainders are out of scope for a first version and are named here only so that
 their absence is a decision.
+
+## Trade messages: review of the old types and a port plan
+
+The goal this serves is `PositionState` driven by real executions, corporate-action records and
+quotes for marking. This section reviews the old order-flow types, records what is worth keeping,
+names what is missing, and says where each new artefact lives.
+
+### What the old code has
+
+Eleven classes in `JavaCepFinance/.../data/marketdata/exchange/`, one topic prefix each in
+`commons/topics/OrderTopics.java`, and contiguous datum ids 30 to 39 in `FInanceDatumIdsPubSub`.
+
+| Class | Role | Datum id |
+|---|---|---|
+| `Order` | new order request | ORDER |
+| `Ack` | exchange acknowledgement | ACK |
+| `Rjct` | reject, with `RejctType {ORDER, ORDER_CANCEL, ORDER_MODIFY}` | RJCT |
+| `OrderCncl` | cancel **request** | ORDERCNCL |
+| `Cncl` | cancel **response**, with `CancelType {ORDER, CANCEL_ACK, ALLORDERS_FIRM, ALLORDERS_TRADER}` | CNCL |
+| `OrderMdfy` | modify **request** | ORDERMDFY |
+| `Mdfy` | modify **response** | MDFY |
+| `Fill` | execution | FILL |
+| `TradeReportMessage` | post-trade report, carrying position and VWAP | TRD-REPORT |
+| `OrderGiveup` | declared type with **zero fields** | GIVEUP |
+| `A_TrdMsg` | **empty marker class** | n/a |
+
+### What is worth keeping
+
+The decomposition. One type per protocol message and one topic per type means a subscriber binds to
+exactly what it cares about, which is what Pulse's typed `onEvent(Topic<P>, P)` wants and what
+removes the old 350-line `switch` as a side effect rather than as a rewrite.
+
+### What is not
+
+**The generic parent does not exist.** `A_TrdMsg extends A_MktDatum` declares no fields, and
+`A_MktDatum` adds only `adjustValues`. Every shared field is copy-pasted into each leaf, and the
+copies drifted: the exchange timestamp is `oExchTstamp` on `Ack` and `exchTstamp` on `Rjct`, `Cncl`
+and `Mdfy`; the ack price is `float oAckPrc` while the order price is `double oPrice` and the fill
+price `double filPrice`. There is no inherited contract to port, only an unenforced convention.
+
+**Acknowledgement and rejection are factored inconsistently.** A new order gets two separate types,
+`Ack` and `Rjct`. A cancel gets one type with a discriminator, `Cncl` defaulting to
+`CancelType.CANCEL_ACK`. A modify gets `Mdfy`. Meanwhile `Rjct` is unified across all three request
+kinds through `RejctType`. So rejection is one type with an enum while acknowledgement is three
+types of different shapes. One convention has to win.
+
+**Absence is encoded as `NaN`.** `filCommission` and `filSlippage` default to `Double.NaN`, which is
+the same sentinel whose debugging residue is still commented out in the old position code.
+
+### The constraint that shapes the port
+
+pulse-data's generator supports **no `$ref`, no `allOf` and no nested objects**: every schema is a
+flat record of scalars, and `StorageMapping` refuses collections. The old parent class therefore
+cannot be reproduced as a parent. The shared field block becomes a documented convention plus a test
+asserting that every trade message carries it identically. That is stronger than the original, since
+the drift listed above would fail such a test.
+
+### Missing types for order flow
+
+**1. Trade bust and correction, absent entirely.** No `TRADE_CANCEL` or `TRADE_CORRECT` execution
+type, no bust flag on `Fill`, and nothing anywhere in the old tree. This was survivable there and is
+not here: D4a made the event id mandatory with one applied-id set, so a busted fill **cannot** be
+undone by resending it, because the kernel would deduplicate it as already applied. A bust needs its
+own event type with its own event id, referencing the original execution id. Until it exists the
+kernel cannot represent a venue taking a trade back.
+
+**2. Terminal states with no originating request**: expired, done-for-day, exchange-initiated
+cancel. `Cncl.isForcedForUnknowOrders` and `ORDERSTATUS_GAVEUP_WAIT` gesture at these; no message
+carries them.
+
+**3. Pending states exist only as order fields.** `ORDERSTATUS_PENDINGCXL` and `PENDINGMDFY` are
+ints on `Order` that nothing publishes. With typed topics, a transition no message carries cannot be
+observed by a subscriber at all.
+
+**4. No order-status or mass-status request and response.** This bears directly on recovery: after a
+crash the order manager must re-learn its open orders from the venue, and nothing models that
+exchange.
+
+**5. Cancel-replace is not distinguished from modify**, where FIX separates them. An explicit
+decision beats silence.
+
+**6. `OrderGiveup` is a declared type with no fields** and a reserved datum id. Specify it or drop
+it.
+
+**7. `Fill` carries no `cumQty` or `leavesQty`.** Leaves is computed on the order
+(`Order.java:385`: `abs(oSize) - abs(filledSz) - abs(cncledSz)`). A position manager that sees a
+fill for an order it never saw, which the old code explicitly tolerated by falling back to the
+fill's instrument id, has no way to know where that order stands.
+
+**8. `Fill` cannot express our own accounting identity.** D4a settled the identity as
+`(strategyId, portfolioId, instrumentId)`. `Fill` carries neither `strategyId` nor `portfolioId`;
+`TradeReportMessage` carries `strategyId` but it is a report, not the event. So a manager would have
+to infer the strategy from the topic name, which is exactly the implicit dependence on naming that
+D4a removed. Either the execution carries both, or something between the adapter and the manager
+attributes them explicitly. This is a requirement our own decisions impose, not a defect of the
+original.
+
+### Port plan: design the family, ship it in three waves
+
+The old position manager's `switch` consumed ten datum ids, and **none is an order-lifecycle
+message**: FILL, CACT, the mark sources (PRICE, TWOSIDEQUOTE, VALUE, INTRADAYBAR), POSITION,
+POSITIONSTATE, TRD-REPORT and HEARTBEAT. Orders, acks, rejects, cancels and modifies never reached
+it. So the lifecycle types are an order-manager concern and do not block `PositionState`.
+
+| Wave | Contents | Unblocks |
+|---|---|---|
+| **1** | the shared trade-message field block, `Execution` (the port of `Fill`), `ExecutionBust`, `CorpAction`, one mark type | `PositionState` with real trades, corporate actions and marks |
+| **2** | `Order`, `Ack`, `Reject`, `CancelRequest`, `CancelResponse`, `ModifyRequest`, `ModifyResponse`, plus the missing terminal and status types | the order manager, which does not exist yet |
+| **3** | `TradeReport`, and giveup if it survives review | reporting |
+
+`TradeReportMessage` embeds `currentPosition` and `currentVwap`, duplicating what `Position`
+publishes, so wave 3 starts by asking whether it is a protocol type at all or a reporting
+convenience that the published view now covers.
+
+### Conventions to settle before the first schema is written
+
+1. **Acknowledgement and rejection get uniform treatment.** Recommendation: one type per message and
+   no discriminator enums. Typed topics give a handler per type for free, and the enums exist only
+   to compensate for one class serving two purposes.
+2. **Routing keys differ by family, deliberately.** `Execution` keys on `instrumentId` so position
+   trackers route; lifecycle messages key on the client order id so order trackers route. The old
+   code keyed fills by `datumKey` with a fallback to the instrument id, which is the same intent
+   without the guarantee.
+3. **Business identity and event identity are separate fields**, as the corporate-action discussion
+   already settled for `corporateActionId`. For an execution the venue's `filExchId` is the business
+   identity and the event id is what the kernel deduplicates on.
+4. **Exact decimals and explicit absence.** Prices and monetary fields are decimals, sizes are int64
+   under D1's `WIRE_MAX_QUANTITY_SCALE`, currency is a code, and an absent commission is absent
+   rather than `NaN`.
+5. **Enums are string codes** until the generator supports enums, validated at application level,
+   exactly as `positionPoint` is today.
+
+### Where the classes live
+
+Schemas are authored once and generate both languages, so only the YAML is written by hand.
+
+| Artefact | Path | Written by |
+|---|---|---|
+| Schema source | `schemas/execution.yaml`, `schemas/execution_bust.yaml`, `schemas/corp_action.yaml`, and one per wave-2 type | hand, reviewed field by field |
+| Generated Java datum | `core/java/src/main/java/com/inventzia/pulse/finance/schemas/Execution.java` and siblings | `./regen.sh` |
+| Generated Python datum | `src/inventzia/pulse/finance/schemas/execution.py` and siblings | `./regen.sh` |
+| SPI registration | `core/java/.../schemas/FinanceDatumTypeProvider.java` and `src/inventzia/pulse/finance/schemas/provider.py` | `./regen.sh`, both regenerated as types are added |
+| Java service entry | `core/java/src/main/resources/META-INF/services/…DatumTypeProvider` | already present, unchanged |
+| Shared-field-block test | `core/java/src/test/java/com/inventzia/pulse/finance/schemas/TradeMessageContractTest.java` | hand |
+| Accounting entry points | `core/java/.../position/PositionTracker.java` | hand, existing class |
+| The adapter that turns an `Execution` into a kernel call | `core/java/.../position/PositionManagerActor.java` | hand, does not exist yet |
+| Order lifecycle state machine (wave 2) | new package `core/java/.../ordermanagement/` | hand, not started |
+| Shared cross-language fixtures | `tests/fixtures/` beside `position_accounting.json` | hand |
+
+Two placement notes.
+
+**`schemas/` is flat.** `regen.sh` discovers schemas with `compgen -G "$HERE/schemas/*.yaml"`, which
+does not recurse, so subdirectories would be silently ignored rather than rejected. pulse-data
+groups its own schemas into `marketdata/`, `platform/` and `common/`, and a dozen finance schemas
+will want the same. Either keep the flat directory and accept the crowding, or extend the glob and
+the staleness check in `regen.sh` to walk subdirectories. The second is a small change and should be
+made before the files arrive rather than after.
+
+**Order management is a new package, not an addition to `position`.** The dependency direction stays
+one way: an order manager may read position state, and the accounting kernel must not learn about
+orders. `PositionTracker` keeps importing only `java.math` and `java.util`, which is what lets the
+arithmetic be proven against fixtures rather than inside a running engine.
+
+### Process
+
+Eleven schemas against the standing practice of confirming each field by field is a lot of rounds.
+Proposed instead: confirm the **shared field block together with `Execution`** first, since every
+later type inherits those decisions, then take wave 2 as a single pass.
