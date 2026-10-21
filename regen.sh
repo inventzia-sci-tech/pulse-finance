@@ -106,7 +106,10 @@ VERSION="$(project_version)"
 PY_OUT="$HERE/src/inventzia/pulse/finance/schemas"
 JAVA_OUT="$HERE/core/java/src/main/java/com/inventzia/pulse/finance/schemas"
 
-have_schemas() { compgen -G "$HERE/schemas/*.yaml" >/dev/null; }
+# Recursive, because both generators discover schemas with rglob("*.yaml"). A non-recursive guard
+# here would disagree with them: schemas kept only in subdirectories would generate correctly while
+# this guard reported "no schemas", turning --check's stale-output branch into a false failure.
+have_schemas() { [[ -n "$(find "$HERE/schemas" -name '*.yaml' -print -quit 2>/dev/null)" ]]; }
 
 if [[ "${1:-}" == "--check" ]]; then
     # An empty schemas/ is a legitimate state, not a failure: the pure accounting kernel is

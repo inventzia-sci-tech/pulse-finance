@@ -1380,12 +1380,22 @@ Schemas are authored once and generate both languages, so only the YAML is writt
 
 Two placement notes.
 
-**`schemas/` is flat.** `regen.sh` discovers schemas with `compgen -G "$HERE/schemas/*.yaml"`, which
-does not recurse, so subdirectories would be silently ignored rather than rejected. pulse-data
-groups its own schemas into `marketdata/`, `platform/` and `common/`, and a dozen finance schemas
-will want the same. Either keep the flat directory and accept the crowding, or extend the glob and
-the staleness check in `regen.sh` to walk subdirectories. The second is a small change and should be
-made before the files arrive rather than after.
+**`schemas/` is flat, and grouping it has a consequence worth knowing first.** Both generators
+discover schemas with `rglob("*.yaml")`, so subdirectories already work. What did not was
+`regen.sh`'s own `have_schemas()` guard, which globbed one level: schemas kept only in
+subdirectories generated correctly while the guard reported none, which turned `--check`'s
+stale-output branch into a false failure advising the developer to **delete** the generated
+bindings. Fixed by making the guard recursive, with the disagreement recorded in a comment so the
+two discovery rules cannot drift apart again.
+
+The consequence to settle before grouping anything: the generators **mirror the subdirectory into
+the output package**, so `schemas/position/position.yaml` generates
+`…finance.schemas.position.Position` rather than `…finance.schemas.Position`. That moves the Java
+package, the Python module and therefore the class FQN, which the `TYPE_ID` namespace rule and the
+type-universe fingerprint both observe. Grouping a dozen trade messages into
+`schemas/orderflow/` is therefore a wire-visible decision, not a tidy-up, and it is cheapest now
+while exactly one schema exists. pulse-data groups its own schemas this way
+(`marketdata/`, `platform/`, `common/`), so the precedent is for grouping rather than against it.
 
 **Order management is a new package, not an addition to `position`.** The dependency direction stays
 one way: an order manager may read position state, and the accounting kernel must not learn about
