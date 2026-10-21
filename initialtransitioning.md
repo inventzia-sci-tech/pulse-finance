@@ -1073,7 +1073,7 @@ checkpoint knows.
 A watermark was then proposed to close the gap, and cannot, because classifying an arriving event
 against a watermark requires knowing its age, and a redelivered old execution **acquires a new
 journal position**. Its offset is evidence about when it was recorded, not about when it happened.
-Bounded retention needs a property of the event or its source: a source sequence, a stated
+Bounded retention needs a property of the event or its source: a business-event sequence with a stable source/epoch scope, a stated
 redelivery contract, or a durable dedup mechanism of its own. Until then the set is kept whole, and
 that is a decision rather than a deferral.
 
@@ -1235,11 +1235,19 @@ removes the old 350-line `switch` as a side effect rather than as a rewrite.
 
 ### What is not
 
-**The generic parent does not exist.** `A_TrdMsg extends A_MktDatum` declares no fields, and
+**The parent supplies a marker, not a shared field contract.** `A_TrdMsg extends A_MktDatum` declares no fields, and
 `A_MktDatum` adds only `adjustValues`. Every shared field is copy-pasted into each leaf, and the
 copies drifted: the exchange timestamp is `oExchTstamp` on `Ack` and `exchTstamp` on `Rjct`, `Cncl`
 and `Mdfy`; the ack price is `float oAckPrc` while the order price is `double oPrice` and the fill
 price `double filPrice`. There is no inherited contract to port, only an unenforced convention.
+
+Preserve
+the useful ability to handle the family generically, without inheriting mutable market-data
+adjustment behaviour. A small finance-owned `TradeMessage extends Datum` interface is a reasonable
+future contract. Generated Java records cannot extend the legacy abstract class, and the current
+generator emits only `implements Datum`; additional interfaces require an explicit generator
+enhancement. The flat shared-field convention and its tests are sufficient to start, without
+hand-editing generated classes or moving finance vocabulary into pulse-data.
 
 **Acknowledgement and rejection are factored inconsistently.** A new order gets two separate types,
 `Ack` and `Rjct`. A cancel gets one type with a discriminator, `Cncl` defaulting to
@@ -1258,6 +1266,12 @@ cannot be reproduced as a parent. The shared field block becomes a documented co
 asserting that every trade message carries it identically. That is stronger than the original, since
 the drift listed above would fail such a test.
 
+The shared field block is the cross-language contract, checked in both generated Java and Python.
+A Java marker interface has no generated Python Protocol or base-class counterpart today; it is
+an optional Java convenience, not the mechanism on which generic family handling depends.
+Requiredness is explicit per family: an unresolved inbound execution may lack internal attribution,
+while the accounting-ready form must have it. Shared fields do not require inventing absent values.
+
 ### Missing types for order flow
 
 **1. Trade bust and correction, absent entirely.** No `TRADE_CANCEL` or `TRADE_CORRECT` execution
@@ -1267,7 +1281,7 @@ undone by resending it, because the kernel would deduplicate it as already appli
 own event type with its own event id, referencing the original execution id. Until it exists the
 kernel cannot represent a venue taking a trade back.
 
-**2. Terminal states with no originating request**: expired, done-for-day, exchange-initiated
+**2. Lifecycle notifications with no originating request**: expired, done-for-day, exchange-initiated
 cancel. `Cncl.isForcedForUnknowOrders` and `ORDERSTATUS_GAVEUP_WAIT` gesture at these; no message
 carries them.
 
@@ -1279,8 +1293,12 @@ observed by a subscriber at all.
 crash the order manager must re-learn its open orders from the venue, and nothing models that
 exchange.
 
-**5. Cancel-replace is not distinguished from modify**, where FIX separates them. An explicit
-decision beats silence.
+**5. Modification needs an explicit replacement-chain contract.**
+
+FIX calls `OrderCancelReplaceRequest` an order modification request. It does not require
+us to invent two equivalent Pulse commands. `ModifyOrderRequest` can map to it if we preserve the
+request/replacement chain and define the quantity semantics. A cancel followed by an independent
+new order is a different operation and must not be silently substituted by an adapter.
 
 **6. `OrderGiveup` is a declared type with no fields** and a reserved datum id. Specify it or drop
 it.
@@ -1290,6 +1308,11 @@ it.
 fill for an order it never saw, which the old code explicitly tolerated by falling back to the
 fill's instrument id, has no way to know where that order stands.
 
+`cumQty` and `leavesQty` are useful order-state evidence, but they are not prerequisites
+for booking a fill into a position. The position manager applies the individual execution quantity
+once. Never book cumulative quantity as a new trade, or infer a fill from a status snapshot.
+Keep the authoritative fill independently usable when its local order is unknown.
+
 **8. `Fill` cannot express our own accounting identity.** D4a settled the identity as
 `(strategyId, portfolioId, instrumentId)`. `Fill` carries neither `strategyId` nor `portfolioId`;
 `TradeReportMessage` carries `strategyId` but it is a report, not the event. So a manager would have
@@ -1298,22 +1321,27 @@ D4a removed. Either the execution carries both, or something between the adapter
 attributes them explicitly. This is a requirement our own decisions impose, not a defect of the
 original.
 
-### Port plan: design the family, ship it in three waves
+### Agreed implementation sequence
 
-The old position manager's `switch` consumed ten datum ids, and **none is an order-lifecycle
-message**: FILL, CACT, the mark sources (PRICE, TWOSIDEQUOTE, VALUE, INTRADAYBAR), POSITION,
-POSITIONSTATE, TRD-REPORT and HEARTBEAT. Orders, acks, rejects, cancels and modifies never reached
-it. So the lifecycle types are an order-manager concern and do not block `PositionState`.
+Design the lifecycle family in parallel with the accounting inputs, but implement it independently.
+Orders and acknowledgements govern working-order exposure; they do not book positions. The first
+usable PositionState slice consumes executions, fees, explicitly scoped corporate actions and marks.
 
-| Wave | Contents | Unblocks |
+| Workstream | Contents | Dependency |
 |---|---|---|
-| **1** | the shared trade-message field block, `Execution` (the port of `Fill`), `ExecutionBust`, `CorpAction`, one mark type | `PositionState` with real trades, corporate actions and marks |
-| **2** | `Order`, `Ack`, `Reject`, `CancelRequest`, `CancelResponse`, `ModifyRequest`, `ModifyResponse`, plus the missing terminal and status types | the order manager, which does not exist yet |
-| **3** | `TradeReport`, and giveup if it survives review | reporting |
+| First field review | Common field block, `Execution`, `Cost`, correction references | Agree identity, attribution, exact values and cost ownership together |
+| Next accounting inputs | `CorpAction` and quote/mark type | Set action scope and valuation policy before handlers |
+| Recovery and corrections | Journal, durable quarantine, checkpoint, then `ExecutionBust` / `ExecutionCorrection` handling | Corrective accounting requires retained history and a proven recomputation/reversal policy |
+| Order lifecycle | Explicit request/result family below, status reconciliation and pending states | Designed now; implemented in `ordermanagement`, independently of the position kernel |
+| Reporting | `TradeReport` if still useful; local uncertain-outcome notification if needed | Derived from authoritative events/state |
 
-`TradeReportMessage` embeds `currentPosition` and `currentVwap`, duplicating what `Position`
-publishes, so wave 3 starts by asking whether it is a protocol type at all or a reporting
-convenience that the published view now covers.
+Correction references are designed now; executable bust/correction handling follows the journal.
+An opposite-side trade is not a general reversal after subsequent trades have changed cost basis.
+Until corrective handling exists, hold unsupported corrections durably and surface them for
+reconciliation; do not silently ignore them or claim full live-feed support.
+
+`TradeReportMessage` embeds position and VWAP. Review it as a derived reporting convenience rather
+than introducing another authoritative accounting input.
 
 ### Conventions to settle before the first schema is written
 
@@ -1321,7 +1349,7 @@ convenience that the published view now covers.
    no discriminator enums. Typed topics give a handler per type for free, and the enums exist only
    to compensate for one class serving two purposes.
 2. **Routing keys differ by family, deliberately.** `Execution` keys on `instrumentId` so position
-   trackers route; lifecycle messages key on the client order id so order trackers route. The old
+   trackers route; lifecycle messages key on the stable internal order id so order trackers route. The old
    code keyed fills by `datumKey` with a fallback to the instrument id, which is the same intent
    without the guarantee.
 3. **Business identity and event identity are separate fields**, as the corporate-action discussion
@@ -1339,7 +1367,7 @@ Schemas are authored once and generate both languages, so only the YAML is writt
 
 | Artefact | Path | Written by |
 |---|---|---|
-| Schema source | `schemas/execution.yaml`, `schemas/execution_bust.yaml`, `schemas/corp_action.yaml`, and one per wave-2 type | hand, reviewed field by field |
+| Schema source | `schemas/execution.yaml`, `schemas/execution_bust.yaml`, `schemas/corp_action.yaml`, and one per lifecycle type | hand, reviewed field by field |
 | Generated Java datum | `core/java/src/main/java/com/inventzia/pulse/finance/schemas/Execution.java` and siblings | `./regen.sh` |
 | Generated Python datum | `src/inventzia/pulse/finance/schemas/execution.py` and siblings | `./regen.sh` |
 | SPI registration | `core/java/.../schemas/FinanceDatumTypeProvider.java` and `src/inventzia/pulse/finance/schemas/provider.py` | `./regen.sh`, both regenerated as types are added |
@@ -1347,7 +1375,7 @@ Schemas are authored once and generate both languages, so only the YAML is writt
 | Shared-field-block test | `core/java/src/test/java/com/inventzia/pulse/finance/schemas/TradeMessageContractTest.java` | hand |
 | Accounting entry points | `core/java/.../position/PositionTracker.java` | hand, existing class |
 | The adapter that turns an `Execution` into a kernel call | `core/java/.../position/PositionManagerActor.java` | hand, does not exist yet |
-| Order lifecycle state machine (wave 2) | new package `core/java/.../ordermanagement/` | hand, not started |
+| Order lifecycle state machine | new package `core/java/.../ordermanagement/` | hand, not started |
 | Shared cross-language fixtures | `tests/fixtures/` beside `position_accounting.json` | hand |
 
 Two placement notes.
@@ -1364,8 +1392,186 @@ one way: an order manager may read position state, and the accounting kernel mus
 orders. `PositionTracker` keeps importing only `java.math` and `java.util`, which is what lets the
 arithmetic be proven against fixtures rather than inside a running engine.
 
-### Process
+### First review round
 
-Eleven schemas against the standing practice of confirming each field by field is a lot of rounds.
-Proposed instead: confirm the **shared field block together with `Execution`** first, since every
-later type inherits those decisions, then take wave 2 as a single pass.
+Agree the **common field block, Execution, Cost and correction references** together.
+CorpAction and the quote type follow immediately. The lifecycle naming and identity contracts below
+are agreed direction; individual field schemas and policies still receive review before generation.
+
+### Agreed direction: favour inexpensive FIX compatibility before freezing the schemas
+
+**Agreed design direction; field schemas remain to be reviewed.** The family-first, execution-first
+sequence is adopted. Give inexpensive changes that preserve a future FIX mapping high weight now:
+identities, request correlation, separate event and state meanings, explicit quantities and precise
+timestamps are difficult to retrofit after journals contain real messages. Building a FIX session
+engine or covering every FIX instrument and message is not a prerequisite for PositionState.
+
+**FIX is a lifecycle reference, not a demand for one-to-one classes.** FIX distinguishes
+`ExecType` (why a report was sent) from `OrdStatus` (the order's state). `ExecutionReport` carries
+more than fills. Pending cancel/replace is not completion, and fills may arrive while either is
+pending. Trade cancellation/correction references a prior execution; order cancellation concerns
+the order. These distinctions should survive normalization into Pulse types.
+Source: [FIX Trading Community, Trade specification, sections 3.1.2–3.1.8](https://www.fixtrading.org/wp-content/uploads/download-manager-files/FIX-Latest-Specification-Trade.pdf).
+This is a design reference; an eventual adapter must declare the FIX version and counterparty
+profile it supports. The cited PDF is dated August 2019, not a claim about the latest deployment.
+
+**Adopted family and naming.** Retain `Execution` as this document's name for a fill;
+do not treat it as the equivalent of every FIX ExecutionReport. Prefer explicit names for the
+other messages so applications need not interpret an ambiguous acknowledgement:
+
+| Purpose | Pulse datum |
+|---|---|
+| Submit an order | `NewOrderRequest` |
+| Final acceptance / rejection of submission | `OrderAccepted`, `OrderRejected` |
+| Request cancellation / report its completion / reject the request | `CancelOrderRequest`, `OrderCancelled`, `CancelRejected` |
+| Request modification / report its completion / reject the request | `ModifyOrderRequest`, `OrderModified`, `ModifyRejected` |
+| New individual fill | `Execution` |
+| Invalidate / correct an earlier fill | `ExecutionBust`, `ExecutionCorrection` |
+| Query / report current order state | `OrderStatusRequest`, `OrderStatusReport` |
+
+Pending receipt, expiry, done-for-day, suspension and unsolicited restatement also need
+representations. They may be explicit event types or carefully specified status notifications;
+choose this before declaring the lifecycle complete. Done-for-day need not terminate a multi-day
+order. `OrderCancelled` must accommodate an unsolicited cancellation with no local request id.
+Mass cancel and mass status can follow, retaining the old trader-/firm-wide cancellation intent.
+`OrderGiveup` should become a local uncertain-outcome notification if retained: a timeout does not
+prove rejection or cancellation and must not authorize an automatic duplicate submission.
+
+**Identity is the highest-value early change.** The proposed internal-to-FIX mapping is
+an adapter contract, not an instruction to use external ids as globally unique Pulse ids:
+
+| Pulse concept | FIX correspondence to preserve |
+|---|---|
+| Stable internal `orderId` | Application identity spanning the replacement chain |
+| Client request/version id | `ClOrdID` (11) |
+| Previous accepted client order/version reference | `OrigClOrdID` (41) |
+| Venue/broker order alias | `OrderID` (37), scoped by its issuing source |
+| Source execution/report identity | `ExecID` (17) |
+| Reference for bust/correction | `ExecRefID` (19) |
+
+Each new/cancel/modify request gets an explicit request identity, and responses identify
+what they answer. The legacy cancel response carries `requestId`, but modify and reject responses
+do not provide the same explicit correlation. Do not resolve a reply against whichever request
+happens to be pending when it arrives. Retain accepted and pending order versions separately so a
+fill during modification still resolves against the effective terms. Persist external-id mappings
+and pending requests in Order Manager recovery state, independently of Position Manager state.
+
+Keep `eventId` separate from these business identities. It identifies an immutable
+logical event, and transport retransmission must preserve it. A fresh UUID on every received copy
+would defeat position deduplication. Define the source/account/session-or-business-day scope needed
+by each adapter to normalize external identities. A changed payload under an already-seen identity
+is a conflict to report, not an ordinary duplicate to discard. Transport sequence numbers and the
+position journal offset have different jobs and must not become interchangeable identities.
+
+**Identity composition rule: no kernel change.** `PositionTracker` receives one flat String
+`eventId`. The adapter composes it deterministically from a versioned tuple such as
+`("pulse-event-v1", sourceNamespace, issuingScope, messageKind, sourceEventId)` using an
+unambiguous canonical encoding (for example a compact JSON array of strings), never unescaped
+separator concatenation. `issuingScope` includes the account, business day or source epoch where
+needed by that source's uniqueness contract. The adapter specifies the exact tuple and stores its
+components for audit. For a fill, the source event identity is the scoped execution/report identity;
+for a fee or correction, it is that distinct message's identity. References use the same scoped
+encoding, not a bare ExecID. A retransmission preserves the original scope and resulting eventId:
+never stamp today's date or the current connection id onto yesterday's resent execution. Missing
+scope is unresolved identity, not permission to guess. Test delimiter collisions, source/account
+collisions, day rollover and cross-session redelivery. The kernel's String API and shared id set
+remain unchanged.
+
+**Durable quarantine precedes booking.** Unknown local order and unresolved accounting identity
+are different conditions. Book an external fill only once its instrument, complete InstrumentSpec
+(multiplier, currency and quantity scale), and strategy/portfolio attribution are resolved and
+validated. Otherwise retain it in a durable quarantine with source identity, original payload,
+reason and provenance; no provisional tracker and no provisional accounting mutation. Journal
+receipt and resolution/release decisions so a restart cannot lose held executions or release one
+twice. Quarantine deduplication records receipt separately from the kernel's applied-id set: held
+is not applied. Record the exact resolved InstrumentSpec and allocation used, so replay does not
+consult changing reference data. Ingestion and accounting application need distinct progress
+markers; a later resolved fill becomes an explicit release into application order, not a rewrite
+of an earlier applied checkpoint. The journal implementation must define this before enabling
+quarantine recovery. Resolution may uncover a late pre-corporate-action execution; use the explicit
+conversion/rejection policy rather than silently booking it on today's terms.
+
+**Terms and quantities should have independent meanings.** Separate `orderType` from
+`timeInForce`; the old constants put IOC beside market and limit. Carry limit and stop prices only
+when applicable, with explicit absence rather than zero or NaN. Specify modify quantity as the new
+total order quantity, including quantities already executed, and handle a fill racing the request
+without silently converting the request into a remaining-quantity instruction. Carry per-fill
+quantity separately from optional cumulative/leaves quantities. Prices and money remain decimal;
+whole-unit int64 quantities remain the deliberate v1 limit, so adapters must reject unsupported
+fractional quantities rather than truncate them. Closed string codes need validation while the
+generator lacks enum support. Keep structured rejection codes as well as human-readable text.
+
+**Time and attribution must survive an adapter.** Preserve business execution time and
+source timestamp precision separately from the timestamp chosen for Pulse dispatch. Document that
+choice, particularly for late reports; do not silently equate execution, reception and dispatch
+times. Preserve the requested destination and actual execution venue separately, as the old Fill
+already did. Include account/source identity and explicit strategy/portfolio attribution, or a
+durable allocation reference resolved before accounting. Missing attribution goes to a visible
+reconciliation path rather than being guessed from the current topic or order cache. An unknown
+local order is not sufficient reason to drop a real fill.
+
+**Requests, facts and state are separate artifacts.** The legacy Order contains requested
+terms alongside filled size, cancelled size and mutable status. Port the request as an immutable
+datum; let the Order Manager own evolving state and publish an `OrderState` view when needed.
+Position accounting must not depend on an order having been acknowledged first. Receiving a
+status report with cumulative filled quantity is not permission to book that quantity again.
+
+**Costs and corrections are accounting inputs too.** Include a standalone **`Cost`** event in the
+first review round for charges arriving after execution, with an event id, amount, currency and
+execution/order reference where available. Define whether an execution embeds an authoritative cost
+or merely an estimate, and how a later `Cost` replaces or supplements it; otherwise both paths can
+charge it. `applyFee(amount, eventId)` already supplies mandatory-id deduplication; use the
+currency-checked entry point when mapping an external charge. No new kernel primitive is needed for
+a positive cost in the accounting currency. Rebates, refunds and cost corrections still need an
+explicit policy. Unknown costs are absent, not zero.
+
+**`Cost`, not `FeeCharged`, deliberately.** The event carries any charge against the account, a
+commission being only the commonest: exchange and clearing fees, regulatory levies, borrow and
+financing charges, custody and settlement costs. A narrow name would have invited a second
+near-identical datum per charge family, which is how the old code ended up with eleven overlapping
+message classes. A free-text **`explanation`** field says what a given charge is. (Spelled
+`explanation`; a wire field name is permanent and crosses both languages, so it is worth spelling
+conventionally.)
+
+**One consequence of the broader name needs settling in the same review.** Free text is not
+routable: the manager cannot read `explanation` to decide which kernel entry point to call, and the
+three candidates are not interchangeable, since `applyFee` reduces cash and accumulates
+`cumulativeFees`, `applyExternalCashFlow` keeps an amount out of PnL entirely, and
+`applyBasisAdjustment` moves cost basis. Recommendation: **`Cost` is defined as the first of those**,
+an amount that reduces cash and accumulates in `cumulativeFees`, with `explanation` purely
+descriptive. Anything that is economically not a cost against PnL is then a different event rather
+than a `Cost` with an unusual explanation. If per-kind analytics are wanted later, a closed
+`costType` string code can be added beside the free text, validated at application level as
+`positionPoint` is; what must not happen is routing decided by parsing prose.
+
+**Slippage stays derived, and corrections are not reverse trades.** Keep slippage as derived
+analytics rather than automatically booking it as cash; this also removes the old `Fill`'s
+`Double.NaN` slippage sentinel. A bust or correction is not generally an opposite-side trade, since
+subsequent trades may already have changed cost basis and realized PnL. Specify recomputation or
+another proven correction policy, preserving original and corrective events in the journal. Do not
+ship a bust schema while implying that the existing kernel can already apply it safely.
+
+**Keep transport-specific work at the boundary.** A future FIX adapter should own session
+logon, sequence recovery/resend, heartbeats, dialect validation and mappings into these domain
+messages. Preserve raw source messages and their correlation to normalized events for audit and
+debugging without putting a generic FIX-tag dictionary into every finance datum. This keeps flat,
+generated cross-language schemas useful while leaving an explicit extension path for broker fields.
+Unsupported semantics must be rejected or surfaced for reconciliation, never silently discarded.
+
+**Acceptance scenarios should pin the lifecycle, not just serialization.** Before an order
+adapter is considered usable, exercise: partial then final fill; fill before local acknowledgement;
+fill during pending cancel/modify; rejected modification leaving accepted terms unchanged;
+unsolicited cancellation/expiry; retransmission with no second booking; a conflicting duplicate;
+reconnect status reconciliation without phantom trades; and a correction/bust after later fills.
+Round-trip exact decimals and every correlation field through both generated languages. Add
+source-message-to-Pulse mapping fixtures when the first FIX dialect is selected; implementers can
+then change transport code without changing the domain interpretation unnoticed.
+
+**Next field-level agreement.** Review the identity/common-field block, `Execution`,
+standalone fees, and the correction references first. Agree the remaining order lifecycle family
+at the same time but implement it independently of the position kernel. For the first usable
+PositionState slice, connect executions, explicitly scoped corporate actions and quotes to the
+manager. Quotes change valuation, not booked cost: define bid/ask/mid/last selection, freshness and
+unavailable-mark behaviour, and retain the valuation inputs if published mark-to-market results
+must be reproducible. This provides a concrete route to live records without making the entire
+Order Manager or FIX stack a prerequisite.

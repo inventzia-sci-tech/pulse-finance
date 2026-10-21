@@ -252,8 +252,12 @@ payload: defensible only because a `MonoStrategyPositionManager` is one strategy
 the topic name encoded it (`POS-STATE-PUB_<strategyId>`). Making the triple explicit removes that
 implicit dependence on topic naming.
 
-**Execution identity: the venue's execution id**, required for deduplication. A fill without one
-cannot be deduplicated and must be rejected rather than accepted hopefully. **Fee identity** is
+**Execution identity: a deterministically composed, source-scoped event id**, required for
+deduplication, not a bare venue ExecID. The adapter encodes a versioned tuple of source namespace,
+issuing scope, message kind and source event id into the kernel's existing String. Its contract
+specifies which account/business-day/epoch fields are needed and the canonical collision-free
+encoding. Retransmission retains the original scope. Unresolved identity must be quarantined,
+not guessed. See the identity composition and durable-quarantine rules in `initialtransitioning.md`. **Fee identity** is
 separate: a commission billed apart from its fill needs its own id, or a replayed fee double-charges
 while the trade correctly deduplicates. D4a settled this by making an id mandatory on every mutating
 input and keeping one shared set, so a fee, a cash flow and a basis adjustment each carry one.
@@ -408,7 +412,7 @@ the arithmetic an identity it never uses.
 | | Decides | Blocks |
 |---|---|---|
 | **D4b** | the replay boundary: the journal's write order and identity, and coherent capture of state with position | when a checkpoint is valid |
-| **D4d** | retention: every id kept in v1; bounding it needs a source sequence or a redelivery contract | operational safety |
+| **D4d** | retention: every id kept in v1; bounding it needs a scoped business-event sequence or a redelivery contract | operational safety |
 
 ### D4 is not yet a complete protocol: four things still unspecified
 
@@ -493,12 +497,23 @@ can be classified against it, and a redelivered old execution **acquires a new j
 Its offset therefore says nothing about its age, and the only thing that could is a property of the
 event or its source.
 
-So bounded retention requires one of: a source sequence that makes an event's age decidable, a
+So bounded retention requires one of: a business-event sequence with an explicit source and stable
+business-day/epoch scope that preserves the original event's position across redelivery, a
 stated redelivery contract from the venue or broker bounding how old a resend can be, or a durable
 deduplication mechanism outside the pruning window with its own retention. Absent one of those,
 **retaining every id without pruning is the defensible v1 position**: a file holds a large set
 comfortably, and the cost of growth is operational while the cost of a silent double count is not.
 Pruning becomes a decision when one of the three is available, not before.
+
+A bare FIX `MsgSeqNum` is a transport sequence, not that business-event sequence. FIX sequences
+can persist across reconnects; they do **not** necessarily reset on every logon. Negotiated reset
+procedures exist, including reset at connection establishment. Neither a new transport sequence
+nor a new journal offset establishes the age of a redelivered execution. Even a scoped business
+sequence requires a source contract for resets, gaps, corrections and redelivery, plus a persisted
+retention boundary and handling for events outside it; adding a date field alone does not prove
+pruning safe. V1 therefore keeps every applied id.
+Source: [FIX Session Layer, sections 4.4.2–4.4.3](https://www.fixtrading.org/wp-content/uploads/download-manager-files/FIX_Session_Layer_June_2020.pdf).
+
 
 **What pins it.** A recovery-equivalence test: process a sequence, capture mid-way, restore, replay
 the remainder from the recorded offset, and assert the final state is **identical** to uninterrupted
