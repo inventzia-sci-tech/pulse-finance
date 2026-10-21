@@ -19,6 +19,7 @@ package com.inventzia.pulse.finance.schemas;
 import com.inventzia.pulse.data.datum.DatumTypeBinding;
 import com.inventzia.pulse.data.datum.DatumTypeProvider;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -35,12 +36,13 @@ public final class FinanceDatumTypeProvider implements DatumTypeProvider {
     @Override
     public Collection<DatumTypeBinding> bindings() {
         return List.of(
-                new DatumTypeBinding(Position.TYPE_ID, Position.TYPE_VERSION, Position.class)
+                new DatumTypeBinding(Position.TYPE_ID, Position.TYPE_VERSION, Position.class),
+                new DatumTypeBinding(Execution.TYPE_ID, Execution.TYPE_VERSION, Execution.class)
         );
     }
 
     @Override
     public Optional<String> manifest() {
-        return Optional.of("pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:aee6114c21acc79c24c599ed7147e9d976276c6e8200cbea9fbfe3a2e7f639d4");
+        return Optional.of("pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:aee6114c21acc79c24c599ed7147e9d976276c6e8200cbea9fbfe3a2e7f639d4;com.inventzia.pulse.finance.schemas.orderflow.Execution:1:03bde2494c10fc61d02675f81eccc17eae9cf6f5d671bb6f095b24cfbacc7af2");
     }
 }

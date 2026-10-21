@@ -28,6 +28,7 @@ All `BigDecimal`; no binary floating point anywhere in a monetary path.
 | `TradeOutcome` | the trade case decomposition made explicit: `OPEN`, `ADD`, `REDUCE`, `CLOSE`, `REVERSE`, `IGNORED_DUPLICATE` |
 | `PositionSnapshot` | complete state for persistence and exact restoration, including applied execution ids |
 | `Side` | `BUY` / `SELL` |
+| `AccountingIdentity` | the `(strategyId, portfolioId, instrumentId)` triple and its one canonical single-string encoding, used as both a routing key and a checkpoint key |
 
 ### `com.inventzia.pulse.finance.schemas`: generated datum types
 
@@ -38,6 +39,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 | Type | |
 |---|---|
 | `Position` | published position view: signed size, VWAP, position point |
+| `orderflow.Execution` | one individual fill: the authoritative accounting input for a trade. Not the equivalent of a FIX ExecutionReport, which also carries order-state transitions with no position effect |
 | `FinanceDatumTypeProvider` | the SPI provider, discovered automatically via `META-INF/services` |
 
 ### Planned
@@ -46,7 +48,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 |---|---|
 | `…finance.position` (additions) | `PositionManagerActor` (the `AbstractActor` rewrite of `MonoStrategyPositionManager`), `PositionAccountingConfig` |
 | `…finance.portfolio` | aggregation across instruments, hedge factor, ANV, notional and beta-adjusted delta |
-| `…finance.schemas` (additions) | `PositionState`, execution and cash-flow events. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
+| `…finance.schemas` (additions) | `PositionState`, `Cost`, `CorpAction`, correction references and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
 | execution / exchange simulation | not started |
 
 Dependency direction is one way: `portfolio → position`. The accounting layer never reads the

@@ -11,6 +11,7 @@ commit the generated output. See `../initialtransitioning.md`,
 | Schema | Type ID | Status |
 |---|---|---|
 | `position.yaml` | `com.inventzia.pulse.finance.schemas.Position` | v1, confirmed field-by-field against the original `A_MktDatum` |
+| `orderflow/execution.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.Execution` | v1, confirmed field-by-field against the original `Fill` |
 
 Departures from the original are recorded on the fields themselves, not here, so they travel
 with the contract: `positionVwap` is an exact decimal rather than a `double` (the measured
@@ -38,3 +39,17 @@ touch, in particular the instrument/multiplier model (D1) and persisted scale (D
 - [x] `./regen.sh --check` green.
 - [ ] Clean-environment installation round trip passing (`../tests/test_installation.py`):
       still open; see the release gate.
+
+## Grouping
+
+Schemas may be grouped into subdirectories, and `orderflow/` is the first. The generators
+discover them with `rglob("*.yaml")` and **mirror the subdirectory into the output package**, so
+`orderflow/execution.yaml` becomes `…finance.schemas.orderflow.Execution` in Java and
+`…finance.schemas.orderflow.execution` in Python. The `$id` is written to match, following
+pulse-data's own convention (`marketdata/cdf_bar.yaml` declares
+`…data.schemas.marketdata.CdfBar`).
+
+Two consequences worth knowing before adding a group. The `TYPE_ID` comes from `$id` and the
+package comes from the path, so the two are independent and must be kept in step by hand. And
+because `TYPE_ID` feeds the provider's manifest fingerprint, moving a schema between directories
+is a wire-visible change, not a tidy-up.
