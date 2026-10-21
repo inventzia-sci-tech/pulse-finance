@@ -52,7 +52,7 @@ An execution whose attribution cannot be resolved must be held in the durable qu
     """The portfolio whose position this execution belongs to. One component of the accounting identity (D4a). New for the same reason as strategyId"""
     source_id: str = Field(alias="sourceId")
     """The source that produced this message: the broker, venue or adapter namespace that scopes every external identifier on it, including venueExecutionId and venueOrderId.
-Required rather than optional, because identity composition is meaningless without it: two brokers may legitimately issue the same ExecID, and nothing can tell them apart afterwards if the namespace was not recorded at ingestion. Ports from the old Fill's brokerId, which defaulted to the string "none" and so could not distinguish "no broker" from "unrecorded""""
+Required rather than optional, because identity composition is meaningless without it: two brokers may legitimately issue the same ExecID, and nothing can tell them apart afterwards if the namespace was not recorded at ingestion. Ports from the old Fill's brokerId, whose default was the literal string 'none', so it could not distinguish an absent broker from an unrecorded one"""
     side: str
     """The direction of this fill: BUY or SELL.
 Narrowed from the old seven-value encoding, which distinguished intent as well as direction: ORDERSIDE_SELLOPEN (sell short) from ORDERSIDE_SELLCLOSE (cover long), ORDERSIDE_BUYOPEN from ORDERSIDE_BUYCOVER, plus BUYUNKNOWN, SELLUNKNOWN and CHOICE. That intent is not an input here, because the kernel derives it: TradeOutcome.Kind reports OPEN, ADD, REDUCE, CLOSE or REVERSE from the signed position the trade actually met. A message asserting its own effect could contradict the position it was applied to, and then two sources of truth would disagree with no way to adjudicate. Direction is reported; effect is computed.
@@ -69,7 +69,7 @@ May be zero or negative. The kernel's requireFinitePrice deliberately checks pre
 A code rather than the old java.util.Currency, which does not survive a cross-language wire format. The kernel checks it against InstrumentSpec.currency and refuses a mismatch, so a fill in the wrong currency is rejected rather than silently booked"""
     venue_execution_id: str = Field(alias="venueExecutionId")
     """The venue's own identity for this fill, FIX ExecID (17), scoped by sourceId.
-Business identity, not the deduplication key: see eventId. This is what a bust or correction references (FIX ExecRefID 19) and what a reconciliation against a broker statement matches on. Ports from the old Fill's filExchId, described there as "the execution id that the exchange gave to this fill""""
+Business identity, not the deduplication key: see eventId. This is what a bust or correction references (FIX ExecRefID 19) and what a reconciliation against a broker statement matches on. Ports from the old Fill's filExchId, whose own comment called it the execution id that the exchange gave to this fill"""
 
     client_order_id: Optional[str] = Field(None, alias="clientOrderId")
     """Our own identity for the order this fill belongs to, FIX ClOrdID (11).

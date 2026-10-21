@@ -134,8 +134,11 @@ if [[ "${1:-}" == "--check" ]]; then
     TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
     generate_into "$TMP/py" "$TMP/java" "$VERSION" >/dev/null
     rc=0
-    diff -ru "$PY_OUT"   "$TMP/py/inventzia/pulse/finance/schemas"       || rc=1
-    diff -ru "$JAVA_OUT" "$TMP/java/com/inventzia/pulse/finance/schemas" || rc=1
+    # -x __pycache__: bytecode caches are not generated output, and anything that imports the
+    # bindings leaves them in the source tree (tests/test_generated_bindings.py does exactly
+    # that), which would otherwise report a spurious mismatch here and fail CI's pin job.
+    diff -ru -x '__pycache__' "$PY_OUT"   "$TMP/py/inventzia/pulse/finance/schemas"       || rc=1
+    diff -ru -x '__pycache__' "$JAVA_OUT" "$TMP/java/com/inventzia/pulse/finance/schemas" || rc=1
     if (( rc )); then
         echo "❌  committed bindings differ from freshly generated output — run ./regen.sh" >&2
         exit 1

@@ -141,8 +141,9 @@ properties:
 
       Required rather than optional, because identity composition is meaningless without it: two
       brokers may legitimately issue the same ExecID, and nothing can tell them apart afterwards
-      if the namespace was not recorded at ingestion. Ports from the old Fill's brokerId, which
-      defaulted to the string "none" and so could not distinguish "no broker" from "unrecorded".
+      if the namespace was not recorded at ingestion. Ports from the old Fill's brokerId, whose
+      default was the literal string 'none', so it could not distinguish an absent broker from an
+      unrecorded one.
 
   side:
     type: string
@@ -203,8 +204,8 @@ properties:
 
       Business identity, not the deduplication key: see eventId. This is what a bust or correction
       references (FIX ExecRefID 19) and what a reconciliation against a broker statement matches
-      on. Ports from the old Fill's filExchId, described there as "the execution id that the
-      exchange gave to this fill".
+      on. Ports from the old Fill's filExchId, whose own comment called it the execution id that
+      the exchange gave to this fill.
 
   clientOrderId:
     type: string

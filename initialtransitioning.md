@@ -465,7 +465,7 @@ option. It would pass the Finance-alone test today and fail the composition test
 
 ### Generator defects found for out-of-repo ownership
 
-Two small pulse-data bugs, both invisible while core was the only consumer. Each is an
+Three small pulse-data bugs, all invisible while core was the only consumer. Each is an
 "improve extension packaging once" fix that benefits every future domain package:
 
 1. **The licence/provenance header is hardcoded to pulse-data.** `generate_python.py` and
@@ -480,8 +480,26 @@ Two small pulse-data bugs, both invisible while core was the only consumer. Each
    version as its own `packageVersion()`, with no warning. It should resolve the version relative to
    `--output-dir`, or refuse to guess. `regen.sh` here passes it explicitly and says why.
 
-Neither blocks the decision; both should be fixed before the first finance release so the generated
-artifacts are correctly attributed.
+3. **A field description ending in a double quote generates unparseable Python.**
+   `generate_python.py:208` takes a description with `.strip().rstrip(".")` and line 266 emits it
+   as `"""{desc}"""`, so a trailing quote, even one behind a full stop, yields four quotes in a
+   row and the module is a syntax error. Found by writing `orderflow/execution.yaml`, whose
+   `venueExecutionId` description ended on a quoted phrase from the old code's own comment.
+
+   The failure mode is the problem as much as the bug. `regen.sh` printed `2 generated` and exited
+   0; `regen.sh --check` passed, because it diffs committed output against freshly generated output
+   and both were broken identically; the Java suite was entirely unaffected, since javadoc has no
+   such rule; and the only thing that failed was an installed-wheel acceptance test, three minutes
+   into the slow suite, reporting a `SyntaxError` raised inside a subprocess. The generator should
+   escape or reject such a description rather than emit invalid source.
+
+   Guarded locally in the meantime by `tests/test_generated_bindings.py`: one test imports every
+   generated module, found by walking files rather than `pkgutil`, which does not descend into a
+   namespace subpackage like `schemas/orderflow/` and so would have missed the broken module; and
+   one lints the schemas for the exact condition, naming the offending field.
+
+None of the three blocks the decision; all should be fixed before the first finance release so the
+generated artifacts are correctly attributed and cannot be silently invalid.
 
 **Mechanics to implement.**
 
