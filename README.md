@@ -40,6 +40,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 |---|---|
 | `Position` | published position view: signed size, VWAP, position point |
 | `orderflow.Execution` | one individual fill: the authoritative accounting input for a trade. Not the equivalent of a FIX ExecutionReport, which also carries order-state transitions with no position effect |
+| `orderflow.Cost` | any charge against the account arriving as its own event: commissions, exchange and clearing fees, levies, borrow and financing, custody. A free-text `explanation` says which; routing is by definition, never by parsing it |
 | `FinanceDatumTypeProvider` | the SPI provider, discovered automatically via `META-INF/services` |
 
 ### Planned

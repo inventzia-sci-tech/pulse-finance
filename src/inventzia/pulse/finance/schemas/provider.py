@@ -16,6 +16,7 @@
 
 from inventzia.pulse.data.datum.provider import DatumTypeBinding
 from inventzia.pulse.finance.schemas.position import Position
+from inventzia.pulse.finance.schemas.orderflow.cost import Cost
 from inventzia.pulse.finance.schemas.orderflow.execution import Execution
 
 
@@ -34,8 +35,9 @@ class FinanceDatumTypeProvider:
     def bindings(self) -> "list[DatumTypeBinding]":
         return [
             DatumTypeBinding(Position.TYPE_ID, Position.TYPE_VERSION, Position),
+            DatumTypeBinding(Cost.TYPE_ID, Cost.TYPE_VERSION, Cost),
             DatumTypeBinding(Execution.TYPE_ID, Execution.TYPE_VERSION, Execution),
         ]
 
     def manifest(self):
-        return "pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:aee6114c21acc79c24c599ed7147e9d976276c6e8200cbea9fbfe3a2e7f639d4;com.inventzia.pulse.finance.schemas.orderflow.Execution:1:03bde2494c10fc61d02675f81eccc17eae9cf6f5d671bb6f095b24cfbacc7af2"
+        return "pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:aee6114c21acc79c24c599ed7147e9d976276c6e8200cbea9fbfe3a2e7f639d4;com.inventzia.pulse.finance.schemas.orderflow.Cost:1:fa9e11eb9530f25cc7625272d84507838f2832bccb4c6956de4269c9e2c1b55f;com.inventzia.pulse.finance.schemas.orderflow.Execution:1:03bde2494c10fc61d02675f81eccc17eae9cf6f5d671bb6f095b24cfbacc7af2"

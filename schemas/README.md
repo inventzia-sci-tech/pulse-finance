@@ -12,6 +12,7 @@ commit the generated output. See `../initialtransitioning.md`,
 |---|---|---|
 | `position.yaml` | `com.inventzia.pulse.finance.schemas.Position` | v1, confirmed field-by-field against the original `A_MktDatum` |
 | `orderflow/execution.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.Execution` | v1, confirmed field-by-field against the original `Fill` |
+| `orderflow/cost.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.Cost` | v1, new: any charge against the account, not a port of a single old type |
 
 Departures from the original are recorded on the fields themselves, not here, so they travel
 with the contract: `positionVwap` is an exact decimal rather than a `double` (the measured

@@ -83,7 +83,8 @@ Optional, deliberately. An unsolicited fill, or one for an order this process ha
     commission: Optional[Decimal] = None
     """The commission charged on this execution, in currency, when the source reports it on the fill itself.
 Absent when unknown, never NaN and never zero standing in for unknown. Whether this field is authoritative or merely an estimate is a per-adapter decision that must be stated, because a later standalone Cost event may describe the same charge: if both are treated as authoritative the charge is booked twice, and the books stay internally consistent while being wrong. The adapter contract says which path owns the charge for a given source.
-Deliberately unconstrained in sign: a maker rebate is a negative commission, and liquidity PROVIDED is exactly when one occurs. A non-negative bound here would reject a legitimate fill. Note also that the generators ignore JSON Schema's minimum and maximum, so a bound written here would document a constraint nothing enforces"""
+Deliberately unconstrained in sign on the wire: a maker rebate is a negative commission, and liquidity PROVIDED is exactly when one occurs, so a non-negative bound here would make a real fill unrepresentable. (A bound would also be decorative: the generators ignore JSON Schema's minimum and maximum.)
+But note what the kernel does today: applyTrade's fee-bearing overload refuses a negative fee outright, so a rebate carried here is representable and NOT yet bookable. Until the rebate policy exists it must be surfaced for reconciliation rather than booked, the same rule corrections follow. Zero is accepted by that overload, which is the ordinary no-fee case"""
     liquidity: Optional[str] = None
     """Whether this fill provided or took liquidity: PROVIDED, TAKEN or UNKNOWN, the constants of the old LiquidityProvision enum unchanged. A validated string code, as side is"""
     comment: Optional[str] = None
