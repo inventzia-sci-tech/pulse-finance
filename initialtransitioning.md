@@ -1349,9 +1349,9 @@ usable PositionState slice consumes executions, fees, explicitly scoped corporat
 
 | Workstream | Contents | Dependency |
 |---|---|---|
-| First field review | Common field block, `Execution`, `Cost`, correction references | Agree identity, attribution, exact values and cost ownership together |
+| First field review | Common field block, `Execution`, `Cost`, `ExecutionVoid` | Agree identity, attribution, exact values and cost ownership together |
 | Next accounting inputs | `CorpAction` and quote/mark type | Set action scope and valuation policy before handlers |
-| Recovery and corrections | Journal, durable quarantine, checkpoint, then `ExecutionBust` / `ExecutionCorrection` handling | Corrective accounting requires retained history and a proven recomputation/reversal policy |
+| Recovery and corrections | Journal, durable quarantine, checkpoint, then `ExecutionVoid` handling | Corrective accounting requires retained history and replay with exclusion, not a new kernel primitive |
 | Order lifecycle | Explicit request/result family below, status reconciliation and pending states | Designed now; implemented in `ordermanagement`, independently of the position kernel |
 | Reporting | `TradeReport` if still useful; local uncertain-outcome notification if needed | Derived from authoritative events/state |
 
@@ -1424,7 +1424,7 @@ arithmetic be proven against fixtures rather than inside a running engine.
 
 ### First review round
 
-Agree the **common field block, Execution, Cost and correction references** together.
+Agree the **common field block, Execution, Cost and `ExecutionVoid`** together.
 CorpAction and the quote type follow immediately. The lifecycle naming and identity contracts below
 are agreed direction; individual field schemas and policies still receive review before generation.
 
@@ -1445,6 +1445,43 @@ Source: [FIX Trading Community, Trade specification, sections 3.1.2–3.1.8](htt
 This is a design reference; an eventual adapter must declare the FIX version and counterparty
 profile it supports. The cited PDF is dated August 2019, not a claim about the latest deployment.
 
+**A worked instance of that principle: one void type, not a bust type and a correction type.** The
+first version of this plan carried `ExecutionBust` and `ExecutionCorrection`, which is the FIX
+shape (`ExecType` `TRADE_CANCEL` and `TRADE_CORRECT`) imported without being tested against our own
+mechanism. Under replay with exclusion both do the same thing, mark an earlier event excluded and
+replay, and only the substitution differs: nothing for a bust, different values for a correction.
+Two types would therefore share almost every field and differ in one respect, which is the
+duplication that left the old code with eleven message classes whose copy-pasted fields drifted,
+and the same argument that made `Cost` one type rather than one per charge family. It is also a
+correctness trap, since any handler that processes a bust must process a correction identically,
+and two types let a subscriber take one and silently miss the other.
+
+So a **correction is a bust plus a replacement fill**: `ExecutionVoid` names the execution being
+invalidated, and the corrected version arrives as an ordinary `Execution` with its own event id.
+That follows from decisions already taken rather than adding any. D4a already requires a new
+immutable event id per message, so a corrected fill must be a new event regardless, since reusing
+the original's id would have it deduplicated and discarded. It matches the supersession rule agreed
+for corporate actions, where a revision is a new event naming the one it supersedes. And
+`Execution` already carries every value field, exactly typed and tested, whereas a correction type
+would restate them all and make "optional" mean two different things at once: absent because
+unchanged, or absent because this is a bust.
+
+The real risk is that a correction becomes two events where the venue sent one, so a partially
+applied correction leaves the position short a fill. An optional `replacedByEventId` on the void
+makes that detectable rather than silent: absent means no replacement is expected, present means
+one is, and a monitor can flag a void whose replacement never arrived. Ordering needs no special
+handling, because both land in the journal, replay applies them in order, and the exclusion set is
+computed from the voids, so a replacement arriving before its void is harmless. Mapping stays at
+the adapter, where the agreed design puts transport differences: `TRADE_CANCEL` becomes a void
+alone, `TRADE_CORRECT` a void plus an `Execution`.
+
+None of this makes a void applicable yet. No composition of the existing kernel entry points
+reverses a fill that later fills have built on, because the allocation the busted fill performed
+against the then-current exposure is not recoverable from the current state, and an opposite-side
+trade manufactures new realized PnL rather than unwinding an allocation. So `ExecutionVoid` is
+defined now and bookable only once the journal supports replay with exclusion; until then an
+arriving void is rejected into the durable quarantine and surfaced, never applied best-effort.
+
 **Adopted family and naming.** Retain `Execution` as this document's name for a fill;
 do not treat it as the equivalent of every FIX ExecutionReport. Prefer explicit names for the
 other messages so applications need not interpret an ambiguous acknowledgement:
@@ -1456,7 +1493,7 @@ other messages so applications need not interpret an ambiguous acknowledgement:
 | Request cancellation / report its completion / reject the request | `CancelOrderRequest`, `OrderCancelled`, `CancelRejected` |
 | Request modification / report its completion / reject the request | `ModifyOrderRequest`, `OrderModified`, `ModifyRejected` |
 | New individual fill | `Execution` |
-| Invalidate / correct an earlier fill | `ExecutionBust`, `ExecutionCorrection` |
+| Invalidate an earlier fill, or correct it | `ExecutionVoid` (one type; a correction is a void plus an ordinary `Execution`) |
 | Query / report current order state | `OrderStatusRequest`, `OrderStatusReport` |
 
 Pending receipt, expiry, done-for-day, suspension and unsolicited restatement also need
