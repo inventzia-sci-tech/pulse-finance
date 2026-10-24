@@ -1635,7 +1635,7 @@ source-message-to-Pulse mapping fixtures when the first FIX dialect is selected;
 then change transport code without changing the domain interpretation unnoticed.
 
 **Next field-level agreement.** Review the identity/common-field block, `Execution`,
-standalone fees, and the correction references first. Agree the remaining order lifecycle family
+standalone costs, and `ExecutionVoid` first. Agree the remaining order lifecycle family
 at the same time but implement it independently of the position kernel. For the first usable
 PositionState slice, connect executions, explicitly scoped corporate actions and quotes to the
 manager. Quotes change valuation, not booked cost: define bid/ask/mid/last selection, freshness and

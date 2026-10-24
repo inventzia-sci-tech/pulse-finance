@@ -49,7 +49,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 |---|---|
 | `…finance.position` (additions) | `PositionManagerActor` (the `AbstractActor` rewrite of `MonoStrategyPositionManager`), `PositionAccountingConfig` |
 | `…finance.portfolio` | aggregation across instruments, hedge factor, ANV, notional and beta-adjusted delta |
-| `…finance.schemas` (additions) | `PositionState`, `Cost`, `CorpAction`, correction references and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
+| `…finance.schemas` (additions) | `PositionState`, `ExecutionVoid`, `CorpAction`, a quote/mark type and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
 | execution / exchange simulation | not started |
 
 Dependency direction is one way: `portfolio → position`. The accounting layer never reads the
