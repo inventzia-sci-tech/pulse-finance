@@ -41,6 +41,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 | `Position` | published position view: signed size, VWAP, position point |
 | `orderflow.Execution` | one individual fill: the authoritative accounting input for a trade. Not the equivalent of a FIX ExecutionReport, which also carries order-state transitions with no position effect |
 | `orderflow.Cost` | any charge against the account arriving as its own event: commissions, exchange and clearing fees, levies, borrow and financing, custody. A free-text `explanation` says which; routing is by definition, never by parsing it |
+| `common.EventVoid` | invalidates any booked event, whatever its type: a busted fill, a reversed charge, a withdrawn corporate action. A correction is a void plus a replacement event, so there is no separate correction type |
 | `FinanceDatumTypeProvider` | the SPI provider, discovered automatically via `META-INF/services` |
 
 ### Planned
@@ -49,7 +50,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 |---|---|
 | `…finance.position` (additions) | `PositionManagerActor` (the `AbstractActor` rewrite of `MonoStrategyPositionManager`), `PositionAccountingConfig` |
 | `…finance.portfolio` | aggregation across instruments, hedge factor, ANV, notional and beta-adjusted delta |
-| `…finance.schemas` (additions) | `PositionState`, `ExecutionVoid`, `CorpAction`, a quote/mark type and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
+| `…finance.schemas` (additions) | `PositionState`, `common.EventVoid`, `CorpAction`, a quote/mark type and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
 | execution / exchange simulation | not started |
 
 Dependency direction is one way: `portfolio → position`. The accounting layer never reads the

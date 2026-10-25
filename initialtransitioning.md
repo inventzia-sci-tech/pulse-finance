@@ -594,6 +594,7 @@ this review; installed-package acceptance has, under local offline installation.
 | `PositionState` schema | **Not written.** Specified in `docs/spec-position-state.md`, pending confirmation. D2 is settled; it now also needs an "unavailable" representation for mark-dependent figures on an unmarkable position. |
 | `Execution` datum | **Written and tested.** `schemas/orderflow/execution.yaml`, 21 fields, the first grouped schema. `AccountingIdentity` supplies the one canonical encoding of the D4a triple, used as both routing key and checkpoint key, with its collision-freedom mutation-tested. Still needs the adapter that turns one into a kernel call. |
 | `Cost` datum | **Written and tested.** `schemas/orderflow/cost.yaml`, 13 fields, sharing Execution's common block so a charge and a fill reach the same tracker. Defined as mapping to exactly one entry point, `applyFeeInCurrency`, so routing never depends on parsing `explanation`. Tests pin both that definition and what the kernel refuses today. |
+| `EventVoid` datum | **Written and tested, deliberately not applicable yet.** `schemas/common/event_void.yaml`, 12 fields, one type for fills, costs and corporate actions because replay with exclusion works by event id regardless of type. A test shows what the obvious shortcut produces instead: an opposite-side trade leaves notional 550 and realized -50 where never having booked the fill leaves 600 and 0, with both sets of books internally consistent. |
 | Corporate-action datum | **Not written.** Needs the identity split (a stable `corporateActionId` plus a per-revision event id) and the basis-transfer scope decision, since the three corrective factors cannot express a cross-instrument transfer. |
 | Recovery journal and checkpoint | **Specified, not built.** The checkpoint is a file (D4c); the boundary is the last applied journal position. D4b and D4d remain open: see the four unspecified items in `docs/spec-accounting-decisions.md`. |
 | Remaining events + actor wrapper | **Blocked on D5**, deliberately, whose prerequisite is essential-actor failure propagation in pulse-beacon. D1 to D4a and D4c are settled. |
@@ -1349,9 +1350,9 @@ usable PositionState slice consumes executions, fees, explicitly scoped corporat
 
 | Workstream | Contents | Dependency |
 |---|---|---|
-| First field review | Common field block, `Execution`, `Cost`, `ExecutionVoid` | Agree identity, attribution, exact values and cost ownership together |
+| First field review | Common field block, `Execution`, `Cost`, `EventVoid` | Agree identity, attribution, exact values and cost ownership together |
 | Next accounting inputs | `CorpAction` and quote/mark type | Set action scope and valuation policy before handlers |
-| Recovery and corrections | Journal, durable quarantine, checkpoint, then `ExecutionVoid` handling | Corrective accounting requires retained history and replay with exclusion, not a new kernel primitive |
+| Recovery and corrections | Journal, durable quarantine, checkpoint, then `EventVoid` handling | Corrective accounting requires retained history and replay with exclusion, not a new kernel primitive |
 | Order lifecycle | Explicit request/result family below, status reconciliation and pending states | Designed now; implemented in `ordermanagement`, independently of the position kernel |
 | Reporting | `TradeReport` if still useful; local uncertain-outcome notification if needed | Derived from authoritative events/state |
 
@@ -1424,7 +1425,7 @@ arithmetic be proven against fixtures rather than inside a running engine.
 
 ### First review round
 
-Agree the **common field block, Execution, Cost and `ExecutionVoid`** together.
+Agree the **common field block, Execution, Cost and `EventVoid`** together.
 CorpAction and the quote type follow immediately. The lifecycle naming and identity contracts below
 are agreed direction; individual field schemas and policies still receive review before generation.
 
@@ -1456,7 +1457,7 @@ and the same argument that made `Cost` one type rather than one per charge famil
 correctness trap, since any handler that processes a bust must process a correction identically,
 and two types let a subscriber take one and silently miss the other.
 
-So a **correction is a bust plus a replacement fill**: `ExecutionVoid` names the execution being
+So a **correction is a bust plus a replacement fill**: `EventVoid` names the event being
 invalidated, and the corrected version arrives as an ordinary `Execution` with its own event id.
 That follows from decisions already taken rather than adding any. D4a already requires a new
 immutable event id per message, so a corrected fill must be a new event regardless, since reusing
@@ -1475,10 +1476,24 @@ computed from the voids, so a replacement arriving before its void is harmless. 
 the adapter, where the agreed design puts transport differences: `TRADE_CANCEL` becomes a void
 alone, `TRADE_CORRECT` a void plus an `Execution`.
 
+**The same argument once more, one level up: `EventVoid`, not `ExecutionVoid`.** Replay with
+exclusion excludes **by event id, whatever type the event was**, so the operation is type-agnostic
+and an execution-specific void would be a narrow wrapper around a general mechanism. A venue
+reversing a *fee* is ordinary, and today it is unrepresentable: a negative `Cost` is a rebate the
+kernel refuses, so the alternative would be a `CostVoid`, then a `CorpActionVoid`, which is exactly
+the proliferation rejected above. One `EventVoid` covers fills, costs and corporate actions, and
+the only thing given up is a field named for FIX `ExecRefID` in particular, which is an
+adapter-level mapping in any case.
+
+Being type-agnostic settles where it lives: **not** under `schemas/orderflow/`, which would name it
+for one of the three families it serves, but under `schemas/common/`, following pulse-data's own
+use of `common/` for cross-cutting types. The directory sets the package and so the `TYPE_ID`, so
+this is a wire-visible choice rather than filing.
+
 None of this makes a void applicable yet. No composition of the existing kernel entry points
 reverses a fill that later fills have built on, because the allocation the busted fill performed
 against the then-current exposure is not recoverable from the current state, and an opposite-side
-trade manufactures new realized PnL rather than unwinding an allocation. So `ExecutionVoid` is
+trade manufactures new realized PnL rather than unwinding an allocation. So `EventVoid` is
 defined now and bookable only once the journal supports replay with exclusion; until then an
 arriving void is rejected into the durable quarantine and surfaced, never applied best-effort.
 
@@ -1493,7 +1508,7 @@ other messages so applications need not interpret an ambiguous acknowledgement:
 | Request cancellation / report its completion / reject the request | `CancelOrderRequest`, `OrderCancelled`, `CancelRejected` |
 | Request modification / report its completion / reject the request | `ModifyOrderRequest`, `OrderModified`, `ModifyRejected` |
 | New individual fill | `Execution` |
-| Invalidate an earlier fill, or correct it | `ExecutionVoid` (one type; a correction is a void plus an ordinary `Execution`) |
+| Invalidate any earlier booked event, or correct it | `EventVoid` (one type for fills, costs and corporate actions; a correction is a void plus a replacement event) |
 | Query / report current order state | `OrderStatusRequest`, `OrderStatusReport` |
 
 Pending receipt, expiry, done-for-day, suspension and unsolicited restatement also need
@@ -1635,7 +1650,7 @@ source-message-to-Pulse mapping fixtures when the first FIX dialect is selected;
 then change transport code without changing the domain interpretation unnoticed.
 
 **Next field-level agreement.** Review the identity/common-field block, `Execution`,
-standalone costs, and `ExecutionVoid` first. Agree the remaining order lifecycle family
+standalone costs, and `EventVoid` first. Agree the remaining order lifecycle family
 at the same time but implement it independently of the position kernel. For the first usable
 PositionState slice, connect executions, explicitly scoped corporate actions and quotes to the
 manager. Quotes change valuation, not booked cost: define bid/ask/mid/last selection, freshness and
