@@ -68,12 +68,33 @@
             <artifactId>pulse-data</artifactId>
             <version>${pulse-data.version}</version>
         </dependency>
-        <!-- pulse-beacon-core is NOT a dependency yet, deliberately. The accounting kernel is
-             pure and the generated datum types need only pulse-data, so declaring beacon here
-             would force anyone building the kernel to build another repository first - which
-             defeats the point of keeping the accounting independent. It comes back with the
-             PositionManagerActor, once D1-D5 are settled. ${pulse-beacon.version} is retained
-             above so that reinstatement is a one-line change. -->
+        <!-- pulse-beacon-core, at `provided` scope, for PositionManagerActor.
+
+             An earlier version of this comment gave as the reason for omitting beacon that
+             declaring it "would force anyone building the kernel to build another repository
+             first, which defeats the point of keeping the accounting independent". That is now
+             true: building this module needs pulse-beacon-core in the local .m2, as CI already
+             arranges by installing pulse-data then pulse-beacon before verifying finance. The
+             independence actually worth keeping is the IMPORT boundary, not the build boundary,
+             and KernelPurityTest enforces it where violations happen: the `position` package may
+             import nothing but java.*, so the arithmetic stays provable against fixtures with no
+             engine, no persistence and no clock.
+
+             `provided` rather than `compile` because beacon is the container. An actor only runs
+             inside an engine, which supplies beacon by definition, so this keeps beacon off every
+             consumer's transitive classpath and out of the jar staged into the wheel, while
+             remaining on the test classpath where the actor's own tests need it.
+
+             A second Maven module would additionally let the kernel COMPILE without beacon. Not
+             taken: the cost lands on stage-runtime-jar.sh and _build_backend.py, which demand and
+             verify exactly one jar by digest and content, and the boundary it would buy is one
+             KernelPurityTest already enforces more precisely. Splitting later is mechanical. -->
+        <dependency>
+            <groupId>com.inventzia.pulse</groupId>
+            <artifactId>pulse-beacon-core</artifactId>
+            <version>${pulse-beacon.version}</version>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-annotations</artifactId>

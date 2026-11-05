@@ -47,6 +47,7 @@ clears. What throws is a defect in our own code or data.
 | `PositionManager` | `accept` per datum type: `Execution`, `Cost`, `EventVoid`, `Instrument`. Also performs the currency check for trades, which the kernel's `applyTrade` deliberately does not do |
 | `Quarantine` | events that arrived, are real, and cannot be booked yet. Receipt is tracked separately from the kernel's applied-id set: held is not applied. Not durable until the journal exists (D4b) |
 | `IngestionResult` | `APPLIED`, `IGNORED_DUPLICATE` or `QUARANTINED`, with a reason someone triaging can act on |
+| `PositionManagerActor` | the pulse-beacon binding: dispatches each payload to the matching `accept`, publishes a `Position` after an applied booking, counts what was not applied. Publication is optional; without a topic it books and publishes nothing |
 
 ### `com.inventzia.pulse.finance.reference`: reference data, projected for the kernel
 
@@ -77,7 +78,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 
 | Package | |
 |---|---|
-| `…finance.manager` (additions) | `PositionManagerActor`, the thin pulse-beacon binding that subscribes to topics and delegates to `PositionManager`. Deliberately separate so the manager stays testable without an engine |
+| `…finance.manager` (additions) | `PositionAccountingConfig`, and the quarantine's durability once the journal exists |
 | `…finance.portfolio` | aggregation across instruments, hedge factor, ANV, notional and beta-adjusted delta |
 | `…finance.schemas` (additions) | `PositionState`, `common.EventVoid`, `CorpAction`, a quote/mark type and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
 | execution / exchange simulation | not started |
