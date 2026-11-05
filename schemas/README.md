@@ -14,6 +14,7 @@ commit the generated output. See `../initialtransitioning.md`,
 | `orderflow/execution.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.Execution` | v1, confirmed field-by-field against the original `Fill` |
 | `orderflow/cost.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.Cost` | v1, new: any charge against the account, not a port of a single old type |
 | `common/event_void.yaml` | `com.inventzia.pulse.finance.schemas.common.EventVoid` | v1, new: invalidates any booked event. In `common/` because it serves fills, costs and corporate actions alike |
+| `reference/instrument.yaml` | `com.inventzia.pulse.finance.schemas.reference.Instrument` | v1, ported from the original `Instrument`, plus the multiplier it lacked. Reference data: carries none of the trade-message common block |
 
 Departures from the original are recorded on the fields themselves, not here, so they travel
 with the contract: `positionVwap` is an exact decimal rather than a `double` (the measured

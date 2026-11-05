@@ -30,6 +30,16 @@ All `BigDecimal`; no binary floating point anywhere in a monetary path.
 | `Side` | `BUY` / `SELL` |
 | `AccountingIdentity` | the `(strategyId, portfolioId, instrumentId)` triple and its one canonical single-string encoding, used as both a routing key and a checkpoint key |
 
+### `com.inventzia.pulse.finance.reference`: reference data, projected for the kernel
+
+The seam between a distributed description and the values the arithmetic enforces. Separate from
+`position` so that package can keep importing nothing but the JDK, which is what lets the
+arithmetic be proven against fixtures with no engine. `KernelPurityTest` enforces that.
+
+| Type | |
+|---|---|
+| `InstrumentCatalog` | holds the effective `Instrument` per id and projects it to `InstrumentSpec`. Malformed reference data is refused when published, not when a later fill needs it; a stale description cannot displace a newer one |
+
 ### `com.inventzia.pulse.finance.schemas`: generated datum types
 
 **Generated, never hand-written** (`./regen.sh`). pulse-finance owns its finance schemas; pulse-data
@@ -42,6 +52,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 | `orderflow.Execution` | one individual fill: the authoritative accounting input for a trade. Not the equivalent of a FIX ExecutionReport, which also carries order-state transitions with no position effect |
 | `orderflow.Cost` | any charge against the account arriving as its own event: commissions, exchange and clearing fees, levies, borrow and financing, custody. A free-text `explanation` says which; routing is by definition, never by parsing it |
 | `common.EventVoid` | invalidates any booked event, whatever its type: a busted fill, a reversed charge, a withdrawn corporate action. A correction is a void plus a replacement event, so there is no separate correction type |
+| `reference.Instrument` | what one instrument is: multiplier, currency, quantity scale, classification. Reference data, not an event, so it carries none of the trade-message common block |
 | `FinanceDatumTypeProvider` | the SPI provider, discovered automatically via `META-INF/services` |
 
 ### Planned
