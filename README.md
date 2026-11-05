@@ -30,6 +30,24 @@ All `BigDecimal`; no binary floating point anywhere in a monetary path.
 | `Side` | `BUY` / `SELL` |
 | `AccountingIdentity` | the `(strategyId, portfolioId, instrumentId)` triple and its one canonical single-string encoding, used as both a routing key and a checkpoint key |
 
+### `com.inventzia.pulse.finance.manager`: booking events into trackers
+
+The component between the datums and the kernel. Owns one `PositionTracker` per
+`AccountingIdentity`, resolves each event's instrument through the catalog, and books it. The
+rewrite of the old `MonoStrategyPositionManager`, whose single ~350-line `switch` on
+`getDatumIntId()` becomes one typed `accept` overload per datum.
+
+**External input never throws; it quarantines.** A fill for an unknown instrument, a charge in the
+wrong currency, a side code nobody recognises: these are things feeds do, not defects. They are
+held unbooked with a reason, and no event id is consumed, so each applies normally once its blocker
+clears. What throws is a defect in our own code or data.
+
+| Type | |
+|---|---|
+| `PositionManager` | `accept` per datum type: `Execution`, `Cost`, `EventVoid`, `Instrument`. Also performs the currency check for trades, which the kernel's `applyTrade` deliberately does not do |
+| `Quarantine` | events that arrived, are real, and cannot be booked yet. Receipt is tracked separately from the kernel's applied-id set: held is not applied. Not durable until the journal exists (D4b) |
+| `IngestionResult` | `APPLIED`, `IGNORED_DUPLICATE` or `QUARANTINED`, with a reason someone triaging can act on |
+
 ### `com.inventzia.pulse.finance.reference`: reference data, projected for the kernel
 
 The seam between a distributed description and the values the arithmetic enforces. Separate from
@@ -59,7 +77,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 
 | Package | |
 |---|---|
-| `…finance.position` (additions) | `PositionManagerActor` (the `AbstractActor` rewrite of `MonoStrategyPositionManager`), `PositionAccountingConfig` |
+| `…finance.manager` (additions) | `PositionManagerActor`, the thin pulse-beacon binding that subscribes to topics and delegates to `PositionManager`. Deliberately separate so the manager stays testable without an engine |
 | `…finance.portfolio` | aggregation across instruments, hedge factor, ANV, notional and beta-adjusted delta |
 | `…finance.schemas` (additions) | `PositionState`, `common.EventVoid`, `CorpAction`, a quote/mark type and the order-lifecycle family. The recovery checkpoint is deliberately **not** here: it is a plain file, not a datum |
 | execution / exchange simulation | not started |
