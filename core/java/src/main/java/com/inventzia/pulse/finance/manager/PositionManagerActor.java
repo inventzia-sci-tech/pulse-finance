@@ -23,6 +23,8 @@ import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -95,9 +97,9 @@ public class PositionManagerActor extends AbstractActor {
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
         if (payload instanceof Execution e) {
-            record(handle(e, PositionPoints.TRADE), topic, payload);
+            record(publishIfApplied(manager.accept(e)), topic, payload);
         } else if (payload instanceof Cost c) {
-            record(handle(c, PositionPoints.CASH_FLOW), topic, payload);
+            record(publishIfApplied(manager.accept(c)), topic, payload);
         } else if (payload instanceof EventVoid v) {
             record(manager.accept(v), topic, payload);
         } else if (payload instanceof Instrument i) {
@@ -120,29 +122,44 @@ public class PositionManagerActor extends AbstractActor {
     // Internal
     // ------------------------------------------------------------------
 
-    /** Codes from the original's PositionPoint enum, saying why a position point exists. */
-    private static final class PositionPoints {
-        static final String TRADE = "ID_TRD";
-        static final String CASH_FLOW = "CASHFLOW";
-        private PositionPoints() {}
+    /**
+     * Retry one blocked event, publishing the position point if it books.
+     *
+     * <p>Use this rather than {@code manager().retry(...)}. The manager books but cannot publish,
+     * so going straight to it produced a release that no subscriber ever heard about, made
+     * permanent by the fact that a later redelivery is a duplicate and republishes nothing. This
+     * overload exists so that releasing from the quarantine and receiving from the feed announce
+     * the position identically.
+     */
+    public Optional<IngestionResult> retry(String eventId) {
+        return manager.retry(eventId).map(this::publishIfApplied);
     }
 
-    private IngestionResult handle(Execution e, String positionPoint) {
-        IngestionResult r = manager.accept(e);
-        if (r.wasApplied()) {
-            publishPosition(new AccountingIdentity(e.strategyId(), e.portfolioId(),
-                                                   e.instrumentId()),
-                            e.eventTime(), positionPoint);
+    /**
+     * Retry every blocked event, publishing each that books.
+     *
+     * @return how many became applied
+     */
+    public int retryAll() {
+        int applied = 0;
+        for (Quarantine.Entry entry : manager.quarantine().blockedEntries()) {
+            Optional<IngestionResult> r = retry(entry.claimedEventId());
+            if (r.isPresent() && r.get().wasApplied()) applied++;
         }
-        return r;
+        return applied;
     }
 
-    private IngestionResult handle(Cost c, String positionPoint) {
-        IngestionResult r = manager.accept(c);
-        if (r.wasApplied()) {
-            publishPosition(new AccountingIdentity(c.strategyId(), c.portfolioId(),
-                                                   c.instrumentId()),
-                            c.eventTime(), positionPoint);
+    /**
+     * The single place a booking becomes an announcement.
+     *
+     * <p>{@link IngestionResult} carries a {@link PositionUpdate} exactly when something was
+     * booked, and its own constructor enforces that pairing, so there is no path on which a
+     * booking silently fails to publish.
+     */
+    private IngestionResult publishIfApplied(IngestionResult r) {
+        if (r.update() != null) {
+            publishPosition(r.update().identity(), r.update().eventTime(),
+                            r.update().positionPoint());
         }
         return r;
     }
@@ -189,11 +206,40 @@ public class PositionManagerActor extends AbstractActor {
             publish(positionTopic, position);
         } catch (RuntimeException failed) {
             publishFailures++;
+            unpublished.add(position);
             log.warn(name() + ": booked but failed to publish " + position.accountingKey()
                     + " at " + position.positionTime() + ": " + failed
-                    + ". The booking stands; this position point is lost, and a redelivery of the "
-                    + "same event will be a duplicate and republish nothing.");
+                    + ". The booking stands and the update is retained for republication; a "
+                    + "redelivery of the same event would be a duplicate and republish nothing.");
         }
+    }
+
+    /**
+     * Position points that were booked but never reached the bus, oldest first. A copy.
+     *
+     * <p>The original immutable updates, not a snapshot of current state. Those are different
+     * things: republishing today's figures under yesterday's event time would announce a position
+     * point that never happened, and would lose the intermediate ones entirely.
+     */
+    public List<Position> unpublished() {
+        return List.copyOf(unpublished);
+    }
+
+    /**
+     * Try again to publish what was retained, oldest first.
+     *
+     * @return how many were published; those that fail again stay retained, in order
+     */
+    public int republishUnpublished() {
+        List<Position> pending = List.copyOf(unpublished);
+        unpublished.clear();
+        int published = 0;
+        for (Position p : pending) {
+            long before = publishFailures;
+            emit(p);                      // re-retains it on failure, preserving order
+            if (publishFailures == before) published++;
+        }
+        return published;
     }
 
     /**
@@ -207,6 +253,7 @@ public class PositionManagerActor extends AbstractActor {
      * state, which belongs with the journal (D4b).
      */
     private long publishFailures;
+    private final List<Position> unpublished = new ArrayList<>();
 
     public long publishFailureCount() { return publishFailures; }
 

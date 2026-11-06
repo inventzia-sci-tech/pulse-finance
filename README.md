@@ -45,9 +45,10 @@ clears. What throws is a defect in our own code or data.
 | Type | |
 |---|---|
 | `PositionManager` | `accept` per datum type: `Execution`, `Cost`, `EventVoid`, `Instrument`. Holds the manager-wide event-id map that the per-tracker kernel set cannot replace, performs the currency check `applyTrade` omits, refuses an accounting-spec change once a tracker exists, and translates the kernel's refusals into held events |
-| `Quarantine` | events that arrived, are real, and cannot be booked yet. Receipt is tracked separately from the kernel's applied-id set: held is not applied. Resolution is the manager's operation (`retry`, `retryAll`), so held and booked can never both be true of one id. **In-memory: a restart loses held events, which blocks reliable live recovery until the journal exists (D4b)** |
+| `Quarantine` | events that arrived, are real, and cannot be booked yet. Two stores: `BLOCKED` is retryable and keyed by event id, `INCIDENT` needs a person and gets a generated receipt, so a conflicting pair is both retained and no booking can delete a conflict record. Held is not applied. **In-memory: a restart loses held events, which blocks reliable live recovery until the journal exists (D4b)** |
+| `PositionUpdate` | what a successful booking obliges its caller to announce, carried on the result so a quarantine release publishes exactly as a feed delivery does |
 | `IngestionResult` | `APPLIED`, `IGNORED_DUPLICATE` or `QUARANTINED`, with a reason someone triaging can act on |
-| `PositionManagerActor` | the pulse-beacon binding: dispatches each payload to the matching `accept`, publishes a `Position` after an applied booking, counts what was not applied. Publication is optional; without a topic it books and publishes nothing |
+| `PositionManagerActor` | the pulse-beacon binding: dispatches each payload to the matching `accept`, publishes from the result so every booking announces, retains a failed publication for `republishUnpublished()`, and owns `retry`/`retryAll` so a release publishes too. Publication is optional; without a topic it books and publishes nothing |
 
 ### `com.inventzia.pulse.finance.reference`: reference data, projected for the kernel
 

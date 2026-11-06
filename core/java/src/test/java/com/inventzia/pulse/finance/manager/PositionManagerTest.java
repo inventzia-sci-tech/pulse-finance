@@ -148,8 +148,9 @@ class PositionManagerTest {
 
         assertThat(m.quarantine().isHeld("ev-1")).isTrue();
         m.accept(clInstrument());
-        assertThat(m.quarantine().release("ev-1")).isPresent();
 
+        // Re-offered, not released first: releasing before reapplying was the footgun that let a
+        // failed retry lose the record of why it was blocked, so the manager now owns resolution.
         assertThat(m.accept(e).wasApplied())
                 .as("applied normally; nothing had to be undone")
                 .isTrue();

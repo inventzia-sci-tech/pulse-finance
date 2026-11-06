@@ -124,8 +124,17 @@ public final class PositionManager {
         Objects.requireNonNull(instrument, "instrument");
         InstrumentSpec incoming = InstrumentCatalog.toSpec(instrument);   // validates first
         Optional<InstrumentSpec> inForce = catalog.specFor(instrument.instrumentId());
+        Optional<Long> heldAsOf = catalog.asOfTimeFor(instrument.instrumentId());
 
-        if (inForce.isPresent() && !inForce.get().equals(incoming)
+        // Only an update that would actually take effect can be an accounting-spec change. A
+        // description older than the one in force changes nothing, so it must reach the catalog
+        // and be ignored there, exactly as it would with no tracker present: refusing it would
+        // turn the catalog's stale-update rule into an exception depending on whether anything had
+        // traded. Equal asOfTime is left to the catalog too, which already separates an exact
+        // redelivery from a same-instant conflict and says so more precisely than this could.
+        boolean wouldTakeEffect = heldAsOf.isEmpty() || instrument.asOfTime() > heldAsOf.get();
+
+        if (wouldTakeEffect && inForce.isPresent() && !inForce.get().equals(incoming)
                 && hasTrackerFor(instrument.instrumentId())) {
             throw new IllegalStateException(
                     "instrument '" + instrument.instrumentId() + "' already has open accounting "
@@ -208,7 +217,7 @@ public final class PositionManager {
 
         PositionTracker tracker = trackerFor(identity, spec.get());
         BigDecimal quantity = BigDecimal.valueOf(e.quantity());
-        return book(h, e, () -> {
+        return book(h, e, identity, PositionUpdate.TRADE, () -> {
             var outcome = e.commission() == null
                     ? tracker.applyTrade(side.get(), quantity, e.price(), e.eventId())
                     : tracker.applyTrade(side.get(), quantity, e.price(), e.commission(),
@@ -261,7 +270,8 @@ public final class PositionManager {
         if (drift.isPresent()) return drift.get();
 
         PositionTracker tracker = trackerFor(identity, spec.get());
-        return book(h, c, () -> tracker.applyFeeInCurrency(c.amount(), c.currency(), c.eventId()));
+        return book(h, c, identity, PositionUpdate.CASH_FLOW,
+                    () -> tracker.applyFeeInCurrency(c.amount(), c.currency(), c.eventId()));
     }
 
     /**
@@ -334,8 +344,8 @@ public final class PositionManager {
      */
     public Optional<IngestionResult> retry(String eventId) {
         Objects.requireNonNull(eventId, "eventId");
-        return quarantine.entries().stream()
-                .filter(en -> en.eventId().equals(eventId))
+        return quarantine.blockedEntries().stream()
+                .filter(en -> en.claimedEventId().equals(eventId))
                 .findFirst()
                 .map(en -> reoffer(en.payload()));
     }
@@ -347,7 +357,9 @@ public final class PositionManager {
      */
     public int retryAll() {
         int applied = 0;
-        for (Quarantine.Entry entry : quarantine.entries()) {       // entries() is a copy
+        // Blocked entries only. An incident is not waiting on anything a retry could change, and
+        // re-offering one would merely record a second incident.
+        for (Quarantine.Entry entry : quarantine.blockedEntries()) {    // a copy
             IngestionResult r = reoffer(entry.payload());
             if (r.wasApplied()) applied++;
         }
@@ -395,25 +407,31 @@ public final class PositionManager {
      */
     private Optional<IngestionResult> preCheck(EventHeader h, Datum payload) {
         if (h.eventId() == null || h.eventId().isBlank()) {
-            // Cannot be quarantined either: the quarantine is keyed by event id. This is the one
-            // external-input case with nowhere to put the event, so it is reported and dropped,
-            // which is why the datum schemas make the id required.
-            return Optional.of(IngestionResult.quarantined(
-                    "event id is blank, so the event can be neither booked nor held: the "
-                    + "quarantine is keyed by it. Type " + h.typeId() + " from source '"
-                    + h.sourceId() + "'"));
+            // Retained as an incident under a generated receipt. A missing deduplication identity
+            // stops it being booked; it must not stop the evidence of receipt being kept, which an
+            // earlier version got wrong by dropping the payload outright.
+            String reason = "business identity unresolved: the event id is blank, so this cannot "
+                    + "be deduplicated and cannot be booked. Retained for reconciliation. Type "
+                    + h.typeId() + " from source '" + h.sourceId() + "'";
+            String receipt = quarantine.recordIncident(h.eventId(), h.typeId(), h.sourceId(),
+                                                       h.eventTime(), reason, payload);
+            return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
         }
 
         Datum prior = offeredByEventId.get(h.eventId());
         if (prior != null && !prior.equals(payload)) {
-            return Optional.of(hold(payload, h.eventId() + "#conflict", h.typeId(), h.sourceId(),
-                    h.eventTime(),
-                    "event id '" + h.eventId() + "' was already seen carrying a different "
+            // An incident with its own receipt, because the event id is precisely what is in
+            // dispute. Two conflicting payloads under one id are two things to reconcile, and
+            // deriving a storage key from that id lost one of them.
+            String reason = "event id '" + h.eventId() + "' was already seen carrying a different "
                     + "payload. A redelivery must be identical; a changed event under one identity "
                     + "is a conflict only its publisher can resolve. Note this is not merely a "
                     + "double count: with different attribution the kernel's per-tracker id set "
                     + "would not recognise it at all, and it would book a second position. "
-                    + "Previously seen: " + prior + " | now: " + payload));
+                    + "Previously seen: " + prior + " | now: " + payload;
+            String receipt = quarantine.recordIncident(h.eventId(), h.typeId(), h.sourceId(),
+                                                       h.eventTime(), reason, payload);
+            return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
         }
         if (appliedEventIds.contains(h.eventId())) {
             return Optional.of(IngestionResult.duplicate(h.eventId()));
@@ -470,7 +488,8 @@ public final class PositionManager {
      *
      * @param booking returns whether the kernel applied it, false meaning already applied there
      */
-    private IngestionResult book(EventHeader h, Datum payload, Supplier<Boolean> booking) {
+    private IngestionResult book(EventHeader h, Datum payload, AccountingIdentity identity,
+                                 String positionPoint, Supplier<Boolean> booking) {
         boolean applied;
         try {
             applied = booking.get();
@@ -484,8 +503,9 @@ public final class PositionManager {
             return IngestionResult.duplicate(h.eventId());
         }
         appliedEventIds.add(h.eventId());
-        quarantine.release(h.eventId());        // booked, so it must no longer read as held
-        return IngestionResult.applied();
+        quarantine.releaseBlocked(h.eventId());  // booked, so it must no longer read as held
+        return IngestionResult.applied(
+                new PositionUpdate(identity, h.eventTime(), positionPoint));
     }
 
     /**
@@ -544,7 +564,7 @@ public final class PositionManager {
 
     private IngestionResult hold(Datum payload, String eventId, String typeId, String sourceId,
                                  long eventTime, String reason) {
-        quarantine.hold(new Quarantine.Entry(eventId, typeId, sourceId, eventTime, reason, payload));
+        quarantine.holdBlocked(eventId, typeId, sourceId, eventTime, reason, payload);
         return IngestionResult.quarantined(reason);
     }
 }

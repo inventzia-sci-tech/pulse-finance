@@ -23,8 +23,12 @@ import java.util.Objects;
  * @param kind   what happened
  * @param detail why, in terms a person triaging a quarantine can act on. Empty for an applied
  *               event, since there is nothing to explain
+ * @param update present exactly when {@code kind} is {@code APPLIED}: the position point the
+ *               caller must announce. Null otherwise, because nothing moved. See
+ *               {@link PositionUpdate} for why this travels on the result rather than being
+ *               recomputed by whoever happens to be publishing
  */
-public record IngestionResult(Kind kind, String detail) {
+public record IngestionResult(Kind kind, String detail, PositionUpdate update) {
 
     public enum Kind {
         /** Booked into a tracker. The accounting moved. */
@@ -49,18 +53,26 @@ public record IngestionResult(Kind kind, String detail) {
     public IngestionResult {
         Objects.requireNonNull(kind, "kind");
         detail = detail == null ? "" : detail;
+        if ((kind == Kind.APPLIED) != (update != null)) {
+            throw new IllegalArgumentException(
+                    "an applied result must carry a position update and a non-applied one must "
+                    + "not: a booking with nothing to announce would be invisible to subscribers, "
+                    + "and an announcement with no booking would describe state that does not "
+                    + "exist. kind=" + kind + " update=" + update);
+        }
     }
 
-    static IngestionResult applied() {
-        return new IngestionResult(Kind.APPLIED, "");
+    static IngestionResult applied(PositionUpdate update) {
+        return new IngestionResult(Kind.APPLIED, "", update);
     }
 
     static IngestionResult duplicate(String eventId) {
-        return new IngestionResult(Kind.IGNORED_DUPLICATE, "event id already applied: " + eventId);
+        return new IngestionResult(Kind.IGNORED_DUPLICATE,
+                                   "event id already applied: " + eventId, null);
     }
 
     static IngestionResult quarantined(String reason) {
-        return new IngestionResult(Kind.QUARANTINED, reason);
+        return new IngestionResult(Kind.QUARANTINED, reason, null);
     }
 
     public boolean wasApplied() {

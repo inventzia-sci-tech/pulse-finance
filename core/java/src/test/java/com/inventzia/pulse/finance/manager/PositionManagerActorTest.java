@@ -209,6 +209,125 @@ class PositionManagerActorTest {
         assertThat(a.published).isEmpty();
     }
 
+    // ------------------------------------------------------------------
+    // Every booking announces, including a quarantine release
+    // ------------------------------------------------------------------
+
+    @Test
+    void releasingFromTheQuarantineThroughTheActorPublishes() {
+        // Previously manager.retry booked directly and published nothing, and because the booking
+        // had succeeded a later redelivery was a duplicate that republished nothing either: the
+        // release was permanently invisible to subscribers.
+        Capturing a = new Capturing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        assertThat(a.published).isEmpty();
+        assertThat(a.manager().quarantine().isHeld("ev-1")).isTrue();
+
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        assertThat(a.retry("ev-1").orElseThrow().wasApplied()).isTrue();
+
+        assertThat(a.published).as("the release announced the position point").hasSize(1);
+        assertThat(a.published.get(0).accountingKey()).isEqualTo(CL_ALPHA.key());
+        assertThat(a.published.get(0).positionPoint()).isEqualTo("ID_TRD");
+        assertThat(a.manager().quarantine().isHeld("ev-1")).isFalse();
+    }
+
+    @Test
+    void retryAllThroughTheActorPublishesEachRelease() {
+        Capturing a = new Capturing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 5, "50"));
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+
+        assertThat(a.retryAll()).isEqualTo(2);
+        assertThat(a.published).hasSize(2);
+        assertThat(a.manager().quarantine().size()).isZero();
+    }
+
+    @Test
+    void anAppliedResultAlwaysCarriesTheUpdateToPublish() {
+        // Enforced by IngestionResult's own constructor, so there is no path on which a booking
+        // quietly fails to produce an announcement.
+        PositionManager m = new PositionManager();
+        m.accept(clInstrument());
+        IngestionResult applied = m.accept(fill("ev-1", "BUY", 10, "50"));
+        assertThat(applied.update()).isNotNull();
+        assertThat(applied.update().identity()).isEqualTo(CL_ALPHA);
+        assertThat(applied.update().positionPoint()).isEqualTo("ID_TRD");
+
+        IngestionResult duplicate = m.accept(fill("ev-1", "BUY", 10, "50"));
+        assertThat(duplicate.update()).as("nothing moved, so nothing to announce").isNull();
+    }
+
+    // ------------------------------------------------------------------
+    // A failed publication is retained, not lost
+    // ------------------------------------------------------------------
+
+    @Test
+    void aFailedPublicationIsRetainedAndCanBeRepublished() {
+        Failing a = new Failing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+
+        assertThat(a.appliedCount()).as("the booking stands").isOne();
+        assertThat(a.publishFailureCount()).isOne();
+        assertThat(a.unpublished()).hasSize(1);
+        assertThat(a.unpublished().get(0).signedPosition()).isEqualTo(10L);
+
+        a.failing = false;
+        assertThat(a.republishUnpublished()).isOne();
+        assertThat(a.unpublished()).isEmpty();
+        assertThat(a.delivered).hasSize(1);
+    }
+
+    @Test
+    void republicationSendsTheOriginalUpdateNotCurrentState() {
+        // "Retrying the original immutable update is different from publishing whatever state
+        // exists later": the retained point is the one that happened, at the time it happened.
+        Failing a = new Failing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+
+        a.failing = false;
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 7, "50"));
+        assertThat(a.delivered).extracting(Position::signedPosition).containsExactly(17L);
+
+        a.republishUnpublished();
+        assertThat(a.delivered).extracting(Position::signedPosition)
+                .as("the lost point reports 10, the position as it then stood, not today's 17")
+                .containsExactly(17L, 10L);
+    }
+
+    @Test
+    void aRepublicationThatFailsAgainStaysRetainedInOrder() {
+        Failing a = new Failing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 1, "50"));
+
+        assertThat(a.unpublished()).hasSize(2);
+        assertThat(a.republishUnpublished()).isZero();
+        assertThat(a.unpublished()).extracting(Position::signedPosition)
+                .as("still both, still oldest first")
+                .containsExactly(10L, 11L);
+    }
+
+    /** Publishes into a list, but fails while {@code failing} is set. */
+    private static final class Failing extends PositionManagerActor {
+        boolean failing = true;
+        final List<Position> delivered = new ArrayList<>();
+
+        Failing(PositionManager m, Topic<Position> topic) { super("positions", m, topic); }
+
+        @Override protected void emit(Position p) {
+            if (failing) {
+                super.emit(p);         // publish() throws unregistered, exercising the real path
+            } else {
+                delivered.add(p);
+            }
+        }
+    }
+
     @Test
     void twoStrategiesBookSeparatelyThroughOneActor() {
         Capturing a = readyActor();

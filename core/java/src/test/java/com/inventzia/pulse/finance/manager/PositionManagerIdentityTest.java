@@ -263,7 +263,10 @@ class PositionManagerIdentityTest {
     }
 
     @Test
-    void aBlankEventIdIsReportedRatherThanReachingTheKernel() {
+    void aBlankEventIdIsRetainedAsAnIncidentRatherThanDiscarded() {
+        // A missing deduplication identity stops the event being booked. It must not stop the
+        // evidence of receipt being kept, which an earlier version got wrong: it reported
+        // QUARANTINED while the quarantine stayed empty, so a real received fill vanished.
         PositionManager m = new PositionManager();
         m.accept(cl(1L, "1"));
         Execution blank = new Execution(CL_ALPHA.key(), 1_100L, "   ", "CL", "alpha", "book1",
@@ -272,10 +275,100 @@ class PositionManagerIdentityTest {
 
         IngestionResult r = m.accept(blank);
         assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
-        assertThat(r.detail())
-                .as("it cannot even be held, since the quarantine is keyed by event id")
-                .contains("blank");
-        assertThat(m.quarantine().size()).isZero();
+        assertThat(r.detail()).contains("business identity unresolved").contains("incident/");
+
+        assertThat(m.quarantine().size()).as("retained, under a generated receipt").isOne();
+        Quarantine.Entry held = m.quarantine().incidents().get(0);
+        assertThat(held.kind()).isEqualTo(Quarantine.Kind.INCIDENT);
+        assertThat(held.payload()).isEqualTo(blank);
+        assertThat(held.claimedEventId()).as("the unusable id is kept as claimed").isBlank();
+        assertThat(m.trackers()).as("and nothing was booked").isEmpty();
+    }
+
+    @Test
+    void twoBlankIdEventsAreBothRetained() {
+        // They cannot be told apart by event id, which is exactly why receipts are generated.
+        PositionManager m = new PositionManager();
+        m.accept(cl(1L, "1"));
+        for (long qty : new long[]{1L, 2L}) {
+            m.accept(new Execution(CL_ALPHA.key(), 1_100L, "", "CL", "alpha", "book1", "ibkr",
+                                   "BUY", qty, BigDecimal.ONE, "USD", "v",
+                                   null, null, null, null, null, null, null, null, null));
+        }
+        assertThat(m.quarantine().incidents()).hasSize(2);
+    }
+
+    // ------------------------------------------------------------------
+    // Conflicts get their own receipts
+    // ------------------------------------------------------------------
+
+    @Test
+    void twoDifferentConflictsUnderOneIdAreBothRetained() {
+        // Measured before the fix: both were stored under eventId + "#conflict", so the second
+        // overwrote nothing and the first was the only record, losing one of the two things
+        // needing reconciliation.
+        PositionManager m = new PositionManager();
+        m.accept(cl(1L, "1"));
+        m.accept(fill("a", 10, "50"));
+        m.accept(fill("a", 11, "51"));
+        m.accept(fill("a", 12, "52"));
+
+        assertThat(m.quarantine().incidents()).hasSize(2);
+        assertThat(m.quarantine().incidents()).extracting(Quarantine.Entry::claimedEventId)
+                .containsExactly("a", "a");
+        assertThat(m.quarantine().incidents()).extracting(Quarantine.Entry::receiptId)
+                .doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aLegitimateEventCannotDeleteAConflictRecord() {
+        // Measured before the fix: an event whose id was literally "a#conflict" booked
+        // successfully and its release removed the conflict record belonging to "a".
+        PositionManager m = new PositionManager();
+        m.accept(cl(1L, "1"));
+        m.accept(fill("a", 10, "50"));
+        m.accept(fill("a", 11, "51"));
+        assertThat(m.quarantine().size()).isOne();
+
+        Execution oddlyNamed = new Execution(CL_ALPHA.key(), 1_100L, "a#conflict", "CL", "alpha",
+                                             "book1", "ibkr", "BUY", 1L, BigDecimal.ONE, "USD",
+                                             "v", null, null, null, null, null, null, null, null,
+                                             null);
+        assertThat(m.accept(oddlyNamed).wasApplied()).isTrue();
+        assertThat(m.quarantine().size()).as("the conflict record is untouched").isOne();
+        assertThat(m.quarantine().hasIncidentFor("a")).isTrue();
+    }
+
+    // ------------------------------------------------------------------
+    // Stale descriptions reach the catalog's own rule
+    // ------------------------------------------------------------------
+
+    @Test
+    void aStaleDescriptionIsIgnoredRatherThanRefusedEvenWithALiveTracker() {
+        // The spec guard must only fire on an update that would actually take effect. An older
+        // description changes nothing, so it belongs to the catalog's stale-update rule; refusing
+        // it would make that rule conditional on whether anything had traded.
+        PositionManager m = new PositionManager();
+        m.accept(cl(5L, "1"));
+        m.accept(fill("f", 1, "10"));
+
+        assertThat(m.accept(cl(2L, "1000")))
+                .as("older, so ignored: reported false, not thrown")
+                .isFalse();
+        assertThat(m.catalog().asOfTimeFor("CL")).contains(5L);
+        assertThat(m.catalog().specFor("CL").orElseThrow().multiplier())
+                .isEqualByComparingTo(BigDecimal.ONE);
+    }
+
+    @Test
+    void aSameInstantConflictIsStillTheCatalogsToReport() {
+        PositionManager m = new PositionManager();
+        m.accept(cl(5L, "1"));
+        m.accept(fill("f", 1, "10"));
+
+        assertThatThrownBy(() -> m.accept(cl(5L, "1000")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("conflict");
     }
 
     @Test
