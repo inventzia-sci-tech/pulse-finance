@@ -20,165 +20,127 @@ import java.math.BigDecimal;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The quarantine's own contract, tested where it is observable.
+ * The incident store, and the view it presents over held events.
  *
- * <p>Some of this cannot be reached through the manager, which is the point of testing it here. An
- * earlier manager-level test checked that a redelivered blocked event does not appear twice by
- * asserting the quarantine's size, which a {@code put} satisfies as well as a {@code putIfAbsent}:
- * overwriting keeps the count at one. The contract is really about what {@code holdBlocked}
- * returns and whether the first entry survives, and the manager ignores both.
+ * <p>Held-ness is not stored here any more: {@link EventLedger} owns it, and this class reads from
+ * it, so an event cannot be held here and booked there. What remains its own is the incident
+ * store, because an incident's event id is exactly what is in doubt and so cannot key it.
  *
- * <p>The separation of blocked entries from incidents is tested here for the same reason: it is a
- * storage property, and the failures it prevents were both storage failures.
+ * <p>The separation is tested here because both failures it prevents were storage failures: two
+ * conflicting payloads for one id collapsing into a single record, and a legitimate event whose id
+ * matched a derived key deleting the conflict record belonging to another event.
  */
 class QuarantineTest {
 
     private static Execution fill(String eventId, long qty) {
-        return new Execution(
-                "alpha|book1|CL", 1_100L, eventId, "CL", "alpha", "book1", "ibkr",
-                "BUY", qty, new BigDecimal("50"), "USD", "v-1",
-                null, null, null, null, null, null, null, null, null);
+        return new Execution("alpha|book1|CL", 1_100L, eventId, "CL", "alpha", "book1", "ibkr",
+                             "BUY", qty, new BigDecimal("50"), "USD", "v-1",
+                             null, null, null, null, null, null, null, null, null);
     }
 
-    private static boolean block(Quarantine q, String eventId, String reason) {
-        return q.holdBlocked(eventId, Execution.TYPE_ID, "ibkr", 1_100L, reason, fill(eventId, 10));
-    }
-
-    // ------------------------------------------------------------------
-    // Blocked entries
-    // ------------------------------------------------------------------
-
-    @Test
-    void blockingReportsWhetherTheEventWasTaken() {
-        Quarantine q = new Quarantine();
-        assertThat(block(q, "ev-1", "instrument unknown")).isTrue();
-        assertThat(block(q, "ev-1", "instrument unknown"))
-                .as("a feed redelivering a blocked event is normal, and must be reported as a "
-                    + "repeat rather than taken again")
-                .isFalse();
-        assertThat(q.size()).isOne();
+    /** The pair as the manager wires them: the quarantine views the ledger it is given. */
+    private record Pair(EventLedger ledger, Quarantine quarantine) {
+        static Pair create() {
+            EventLedger l = new EventLedger();
+            return new Pair(l, new Quarantine(l));
+        }
+        void hold(String id, String reason) {
+            ledger.hold(id, Execution.TYPE_ID, "ibkr", 1_100L, reason, fill(id, 10));
+        }
     }
 
     @Test
-    void theFirstReasonSurvivesARedelivery() {
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "original reason");
-        block(q, "ev-1", "a later, different reason");
+    void heldEventsAreReadFromTheLedger() {
+        Pair p = Pair.create();
+        p.hold("ev-1", "instrument unknown");
 
-        assertThat(q.entries()).hasSize(1);
-        assertThat(q.entries().get(0).reason()).isEqualTo("original reason");
+        assertThat(p.quarantine().isHeld("ev-1")).isTrue();
+        assertThat(p.quarantine().held()).extracting(Quarantine.Entry::claimedEventId)
+                .containsExactly("ev-1");
+        assertThat(p.quarantine().held().get(0).reason()).isEqualTo("instrument unknown");
+        assertThat(p.quarantine().size()).isOne();
     }
 
     @Test
-    void aBlockedEntryIsStoredUnderItsOwnEventId() {
-        // So that a successful booking can release it by event id, which is the only identity the
-        // booking path has.
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "blocked");
+    void aBookedEventIsNoLongerHeldWithoutTheQuarantineBeingTold() {
+        // The consequence of the quarantine being a view: there is no second structure to keep in
+        // step, so the inconsistency cannot arise.
+        Pair p = Pair.create();
+        p.hold("ev-1", "waiting");
+        p.ledger().book("ev-1", Execution.TYPE_ID, "ibkr", 1_100L, fill("ev-1", 10));
 
-        assertThat(q.isHeld("ev-1")).isTrue();
-        assertThat(q.byReceipt("ev-1")).isPresent();
-        assertThat(q.byReceipt("ev-1").orElseThrow().kind()).isEqualTo(Quarantine.Kind.BLOCKED);
+        assertThat(p.quarantine().isHeld("ev-1")).isFalse();
+        assertThat(p.quarantine().size()).isZero();
     }
-
-    @Test
-    void releasingRemovesABlockedEntry() {
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "blocked");
-
-        assertThat(q.releaseBlocked("ev-1")).isTrue();
-        assertThat(q.isHeld("ev-1")).isFalse();
-        assertThat(q.releaseBlocked("ev-1")).as("releasing twice is false, not an error").isFalse();
-    }
-
-    @Test
-    void blockedEntriesArriveInArrivalOrderWhichIsReleaseOrder() {
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "first");
-        block(q, "ev-2", "second");
-        block(q, "ev-3", "third");
-
-        assertThat(q.blockedEntries()).extracting(Quarantine.Entry::claimedEventId)
-                .containsExactly("ev-1", "ev-2", "ev-3");
-    }
-
-    // ------------------------------------------------------------------
-    // Incidents
-    // ------------------------------------------------------------------
 
     @Test
     void everyIncidentGetsItsOwnRecordEvenUnderOneEventId() {
-        // The measured failure this prevents: two conflicting payloads for one id collapsed into
-        // a single record, so one of the two things needing reconciliation was simply lost.
-        Quarantine q = new Quarantine();
-        String first = q.recordIncident("a", Execution.TYPE_ID, "ibkr", 1L, "conflict 1",
-                                        fill("a", 11));
-        String second = q.recordIncident("a", Execution.TYPE_ID, "ibkr", 1L, "conflict 2",
-                                         fill("a", 12));
+        // Measured before the fix: both were stored under eventId + "#conflict", so only one
+        // record survived and one of the two things needing reconciliation was lost.
+        Pair p = Pair.create();
+        String first = p.quarantine().recordIncident("a", Execution.TYPE_ID, "ibkr", 1L,
+                                                     "conflict 1", fill("a", 11));
+        String second = p.quarantine().recordIncident("a", Execution.TYPE_ID, "ibkr", 1L,
+                                                      "conflict 2", fill("a", 12));
 
         assertThat(first).isNotEqualTo(second);
-        assertThat(q.size()).isEqualTo(2);
-        assertThat(q.incidents()).extracting(Quarantine.Entry::reason)
+        assertThat(p.quarantine().incidents()).extracting(Quarantine.Entry::reason)
                 .containsExactly("conflict 1", "conflict 2");
-        assertThat(q.incidents()).extracting(Quarantine.Entry::claimedEventId)
+        assertThat(p.quarantine().incidents()).extracting(Quarantine.Entry::claimedEventId)
                 .as("both still name the business identity they contend over")
                 .containsExactly("a", "a");
     }
 
     @Test
-    void anIncidentIsNotReleasableByEventId() {
-        // The other measured failure: conflicts were stored under a key derived from the event id,
-        // so a legitimate event whose id matched that derived form booked successfully and deleted
-        // the conflict record on release. With separate stores it cannot be expressed.
-        Quarantine q = new Quarantine();
-        q.recordIncident("a", Execution.TYPE_ID, "ibkr", 1L, "conflict", fill("a", 11));
+    void anIncidentIsNotHeldAndCannotBeClearedByABooking() {
+        // The second measured failure: a legitimate event whose id matched the derived conflict
+        // key booked successfully and deleted the conflict record for another event.
+        Pair p = Pair.create();
+        p.quarantine().recordIncident("a", Execution.TYPE_ID, "ibkr", 1L, "conflict",
+                                      fill("a", 11));
 
-        assertThat(q.isHeld("a")).as("an incident is not blocked: nothing is waiting").isFalse();
-        assertThat(q.releaseBlocked("a")).isFalse();
-        assertThat(q.hasIncidentFor("a")).isTrue();
-        assertThat(q.size()).isOne();
+        assertThat(p.quarantine().isHeld("a")).as("an incident waits on nothing").isFalse();
+        p.ledger().book("a", Execution.TYPE_ID, "ibkr", 1L, fill("a", 10));
+        assertThat(p.quarantine().hasIncidentFor("a")).isTrue();
+        assertThat(p.quarantine().size()).isOne();
     }
 
     @Test
-    void anIncidentReceiptCannotCollideWithAnEventIdHoweverItIsNamed()
-    {
-        // Including an event id that imitates a receipt. The two stores are separate, so the
-        // receipt namespace and the event-id namespace cannot overlap at all.
-        Quarantine q = new Quarantine();
-        String receipt = q.recordIncident("a", Execution.TYPE_ID, "ibkr", 1L, "conflict",
-                                          fill("a", 11));
-        block(q, receipt, "a blocked event whose id looks exactly like that receipt");
+    void anIncidentReceiptCannotCollideWithAnEventIdHoweverItIsNamed() {
+        // The namespaces are different stores, so an event id imitating a receipt is harmless.
+        Pair p = Pair.create();
+        String receipt = p.quarantine().recordIncident("a", Execution.TYPE_ID, "ibkr", 1L,
+                                                       "conflict", fill("a", 11));
+        p.hold(receipt, "a held event whose id looks exactly like that receipt");
 
-        assertThat(q.size()).isEqualTo(2);
-        assertThat(q.releaseBlocked(receipt)).isTrue();
-        assertThat(q.byReceipt(receipt)).as("the incident is untouched").isPresent();
-        assertThat(q.byReceipt(receipt).orElseThrow().kind())
+        assertThat(p.quarantine().size()).isEqualTo(2);
+        p.ledger().book(receipt, Execution.TYPE_ID, "ibkr", 1L, fill(receipt, 1));
+        assertThat(p.quarantine().byReceipt(receipt).orElseThrow().kind())
+                .as("the incident is untouched")
                 .isEqualTo(Quarantine.Kind.INCIDENT);
     }
 
     @Test
-    void blockedAndIncidentsAreBothVisibleTogether() {
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "blocked");
-        q.recordIncident("ev-2", Execution.TYPE_ID, "ibkr", 1L, "conflict", fill("ev-2", 5));
+    void heldAndIncidentsAreBothVisibleTogether() {
+        Pair p = Pair.create();
+        p.hold("ev-1", "waiting");
+        p.quarantine().recordIncident("ev-2", Execution.TYPE_ID, "ibkr", 1L, "conflict",
+                                      fill("ev-2", 5));
 
-        assertThat(q.size()).isEqualTo(2);
-        assertThat(q.entries()).extracting(Quarantine.Entry::kind)
-                .as("blocked first, then incidents")
+        assertThat(p.quarantine().size()).isEqualTo(2);
+        assertThat(p.quarantine().entries()).extracting(Quarantine.Entry::kind)
+                .as("held first, then incidents")
                 .containsExactly(Quarantine.Kind.BLOCKED, Quarantine.Kind.INCIDENT);
-        assertThat(q.blockedEntries()).hasSize(1);
-        assertThat(q.incidents()).hasSize(1);
     }
 
     @Test
     void theReturnedListsAreCopies() {
-        Quarantine q = new Quarantine();
-        block(q, "ev-1", "blocked");
-        q.recordIncident("ev-2", Execution.TYPE_ID, "ibkr", 1L, "conflict", fill("ev-2", 5));
-        q.entries().clear();
-        q.blockedEntries().clear();
-        q.incidents().clear();
-        assertThat(q.size()).as("a caller cannot empty the quarantine by clearing a view")
-                .isEqualTo(2);
+        Pair p = Pair.create();
+        p.hold("ev-1", "waiting");
+        p.quarantine().recordIncident("ev-2", Execution.TYPE_ID, "ibkr", 1L, "c", fill("ev-2", 5));
+        p.quarantine().entries().clear();
+        p.quarantine().held().clear();
+        p.quarantine().incidents().clear();
+        assertThat(p.quarantine().size()).isEqualTo(2);
     }
 }

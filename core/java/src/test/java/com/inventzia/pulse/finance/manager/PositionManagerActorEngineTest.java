@@ -120,6 +120,69 @@ class PositionManagerActorEngineTest {
         assertThat(capturer.routedKeys).containsExactlyInAnyOrder(ALPHA.key(), BETA.key());
     }
 
+    @Test
+    void aQuarantinedFillReachesARealSubscriberWhenItIsReleased() throws Exception {
+        // The one regression the emit-override tests cannot give: a release that actually travels
+        // the bus to a subscriber. Previously manager.retry booked without publishing, so a
+        // release was permanently invisible, and because the booking had succeeded a redelivery
+        // was a duplicate that republished nothing either.
+        //
+        // The fill arrives before its instrument, so it is held; the instrument follows on the
+        // same beat; the actor retries at end of run and the capturer must receive the position.
+        MultiClientEngine engine = new MultiClientEngine("engine", START, END);
+
+        HeartBeatGateway beat = new HeartBeatGateway(
+                "beat", BEATS, "B", 100_000L, FIRST_BEAT, START, END);
+        OutOfOrderSource source = new OutOfOrderSource("source");
+        PositionManagerActor manager =
+                new PositionManagerActor("positions", new PositionManager(), POSITIONS);
+        Capturer capturer = new Capturer("capturer");
+
+        engine.registerPublisher(beat, BEATS, List.of("B"));
+        engine.registerActor(source, Map.of(BEATS, List.of("B")),
+                             Map.of(INSTRUMENTS, List.of("CL"), FILLS, List.of(ALPHA.key())));
+        engine.registerActor(manager,
+                             Map.of(INSTRUMENTS, List.of("CL"), FILLS, List.of(ALPHA.key())),
+                             Map.of(POSITIONS, List.of(ALPHA.key())), true);
+        engine.registerActor(capturer, Map.of(POSITIONS, List.of(ALPHA.key())), Map.of());
+
+        Thread engineThread = new Thread(engine, "engine");
+        engineThread.start();
+        RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
+        new Thread(beat, "beat").start();
+        engineThread.join(15_000);
+
+        // It was held when it arrived, because its instrument had not.
+        assertThat(manager.quarantinedCount()).isEqualTo(1);
+
+        // Then the instrument took effect and the actor released it, publishing on the live bus
+        // while the engine was still running, which is the only moment it could.
+        assertThat(capturer.received).hasSize(1);
+        assertThat(capturer.received.get(0).accountingKey()).isEqualTo(ALPHA.key());
+        assertThat(capturer.received.get(0).signedPosition()).isEqualTo(10L);
+        assertThat(capturer.routedKeys).containsExactly(ALPHA.key());
+
+        // And the lifecycle says so: published, not merely booked.
+        assertThat(manager.manager().stateOf("ev-late")).contains(EventState.PUBLISHED);
+        assertThat(manager.manager().bookedButUnpublished()).isEmpty();
+        assertThat(manager.publishFailureCount()).isZero();
+    }
+
+    /** Publishes the fill before the instrument it needs, so the fill must be held. */
+    private static final class OutOfOrderSource extends AbstractActor {
+        OutOfOrderSource(String name) { super(name); }
+
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            long t = payload.getDatumTime();
+            publish(FILLS, new Execution(ALPHA.key(), t, "ev-late", "CL", "alpha", "book1",
+                                         "ibkr", "BUY", 10L, new BigDecimal("50"), "USD", "v-late",
+                                         null, null, null, null, null, null, null, null, null));
+            publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", new BigDecimal("1000"), 0,
+                                                2, "NYMEX", null, "Energy", "Crude", "WTI"));
+        }
+    }
+
     /** Turns one heartbeat into an instrument description and one fill per strategy. */
     private static final class Source extends AbstractActor {
         Source(String name) { super(name); }

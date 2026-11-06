@@ -214,34 +214,68 @@ class PositionManagerActorTest {
     // ------------------------------------------------------------------
 
     @Test
-    void releasingFromTheQuarantineThroughTheActorPublishes() {
-        // Previously manager.retry booked directly and published nothing, and because the booking
-        // had succeeded a later redelivery was a duplicate that republished nothing either: the
-        // release was permanently invisible to subscribers.
+    void anArrivingInstrumentReleasesWhatWasWaitingForItAndPublishes() {
+        // A fill before its instrument is the ordinary out-of-order case. The description taking
+        // effect is also the only moment the actor can still publish the release: an operator
+        // calling retryAll() after a run has ended would book with no bus to announce on.
         Capturing a = new Capturing(new PositionManager(), POSITIONS);
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         assertThat(a.published).isEmpty();
-        assertThat(a.manager().quarantine().isHeld("ev-1")).isTrue();
+        assertThat(a.manager().stateOf("ev-1")).contains(EventState.HELD);
 
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
-        assertThat(a.retry("ev-1").orElseThrow().wasApplied()).isTrue();
 
         assertThat(a.published).as("the release announced the position point").hasSize(1);
         assertThat(a.published.get(0).accountingKey()).isEqualTo(CL_ALPHA.key());
         assertThat(a.published.get(0).positionPoint()).isEqualTo("ID_TRD");
-        assertThat(a.manager().quarantine().isHeld("ev-1")).isFalse();
+        assertThat(a.manager().stateOf("ev-1"))
+                .as("published, not merely booked")
+                .contains(EventState.PUBLISHED);
+        assertThat(a.retry("ev-1")).as("nothing left to retry").isEmpty();
     }
 
     @Test
-    void retryAllThroughTheActorPublishesEachRelease() {
+    void severalHeldFillsAreAllReleasedTogether() {
         Capturing a = new Capturing(new PositionManager(), POSITIONS);
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 5, "50"));
+        assertThat(a.manager().ledger().countInState(EventState.HELD)).isEqualTo(2);
+
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+
+        assertThat(a.published).hasSize(2);
+        assertThat(a.manager().quarantine().size()).isZero();
+        assertThat(a.manager().ledger().countInState(EventState.PUBLISHED)).isEqualTo(2);
+    }
+
+    @Test
+    void anExplicitRetryBooksAndPublishes() {
+        // retry() in isolation: the instrument is given straight to the manager, so the actor's
+        // own auto-release does not fire and this exercises the explicit path operators use.
+        PositionManager m = new PositionManager();
+        Capturing a = new Capturing(m, POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        assertThat(a.manager().stateOf("ev-1")).contains(EventState.HELD);
+
+        m.accept(clInstrument());                       // not via the actor: no auto-release
+        assertThat(a.published).isEmpty();
+
+        assertThat(a.retry("ev-1").orElseThrow().wasApplied()).isTrue();
+        assertThat(a.published).hasSize(1);
+        assertThat(a.manager().stateOf("ev-1")).contains(EventState.PUBLISHED);
+    }
+
+    @Test
+    void retryAllBooksAndPublishesEachRelease() {
+        PositionManager m = new PositionManager();
+        Capturing a = new Capturing(m, POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 5, "50"));
+        m.accept(clInstrument());
 
         assertThat(a.retryAll()).isEqualTo(2);
         assertThat(a.published).hasSize(2);
-        assertThat(a.manager().quarantine().size()).isZero();
+        assertThat(m.quarantine().size()).isZero();
     }
 
     @Test

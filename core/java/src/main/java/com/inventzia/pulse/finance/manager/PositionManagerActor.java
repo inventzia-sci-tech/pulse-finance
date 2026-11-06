@@ -97,9 +97,9 @@ public class PositionManagerActor extends AbstractActor {
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
         if (payload instanceof Execution e) {
-            record(publishIfApplied(manager.accept(e)), topic, payload);
+            record(publishIfApplied(e.eventId(), manager.accept(e)), topic, payload);
         } else if (payload instanceof Cost c) {
-            record(publishIfApplied(manager.accept(c)), topic, payload);
+            record(publishIfApplied(c.eventId(), manager.accept(c)), topic, payload);
         } else if (payload instanceof EventVoid v) {
             record(manager.accept(v), topic, payload);
         } else if (payload instanceof Instrument i) {
@@ -109,6 +109,18 @@ public class PositionManagerActor extends AbstractActor {
             boolean effective = manager.accept(i);
             log.largeInfo(() -> name() + ": instrument " + i.instrumentId()
                     + (effective ? " is now effective" : " ignored, a newer description holds"));
+            if (effective) {
+                // Reference data arriving is the commonest reason a held event becomes bookable,
+                // and the only moment at which this actor can still publish: an operator calling
+                // retryAll() after the run has ended would book without reaching the bus, because
+                // the engine is gone. So a description taking effect releases what was waiting on
+                // it, which is also what a feed delivering a fill before its instrument needs.
+                int released = retryAll();
+                if (released > 0) {
+                    log.largeInfo(() -> name() + ": released " + released
+                            + " held event(s) after " + i.instrumentId() + " took effect");
+                }
+            }
         } else {
             unhandled++;
             log.warn(name() + ": no handler for payload type "
@@ -132,7 +144,7 @@ public class PositionManagerActor extends AbstractActor {
      * the position identically.
      */
     public Optional<IngestionResult> retry(String eventId) {
-        return manager.retry(eventId).map(this::publishIfApplied);
+        return manager.retry(eventId).map(r -> publishIfApplied(eventId, r));
     }
 
     /**
@@ -142,8 +154,8 @@ public class PositionManagerActor extends AbstractActor {
      */
     public int retryAll() {
         int applied = 0;
-        for (Quarantine.Entry entry : manager.quarantine().blockedEntries()) {
-            Optional<IngestionResult> r = retry(entry.claimedEventId());
+        for (EventLedger.Entry entry : manager.ledger().inState(EventState.HELD)) {
+            Optional<IngestionResult> r = retry(entry.eventId());
             if (r.isPresent() && r.get().wasApplied()) applied++;
         }
         return applied;
@@ -156,10 +168,15 @@ public class PositionManagerActor extends AbstractActor {
      * booked, and its own constructor enforces that pairing, so there is no path on which a
      * booking silently fails to publish.
      */
-    private IngestionResult publishIfApplied(IngestionResult r) {
+    private IngestionResult publishIfApplied(String eventId, IngestionResult r) {
         if (r.update() != null) {
-            publishPosition(r.update().identity(), r.update().eventTime(),
-                            r.update().positionPoint());
+            boolean reached = publishPosition(r.update().identity(), r.update().eventTime(),
+                                              r.update().positionPoint(), eventId);
+            if (reached) {
+                // Published is a state, not a tally: an event left BOOKED is one some subscriber
+                // never heard about, and that has to be answerable afterwards.
+                manager.markPublished(eventId);
+            }
         }
         return r;
     }
@@ -172,17 +189,19 @@ public class PositionManagerActor extends AbstractActor {
      * committing, and an absent VWAP publishes as zero, with {@code signedPosition} being how a
      * reader tells "flat" from "acquired at zero".
      */
-    private void publishPosition(AccountingIdentity identity, long eventTime,
-                                 String positionPoint) {
+    private boolean publishPosition(AccountingIdentity identity, long eventTime,
+                                    String positionPoint, String eventId) {
         if (positionTopic == null) {
-            return;
+            // No topic: nothing is announced, and nothing claims to have been. The booking stays
+            // BOOKED, which is the honest state for a manager with no subscribers.
+            return false;
         }
         Optional<PositionTracker> tracker = manager.trackerFor(identity);
         if (tracker.isEmpty()) {
-            return;    // unreachable after an applied booking, which creates the tracker
+            return false;    // unreachable after an applied booking, which creates the tracker
         }
         PositionTracker t = tracker.get();
-        emit(new Position(
+        return attempt(eventId, new Position(
                 identity.key(),
                 identity.strategyId(),
                 identity.portfolioId(),
@@ -202,15 +221,34 @@ public class PositionManagerActor extends AbstractActor {
      * thing under test is the projection from tracker to datum rather than the bus.
      */
     protected void emit(Position position) {
+        publish(positionTopic, position);
+    }
+
+    /** What a booking owes a subscriber, kept until it is delivered. */
+    private record Pending(String eventId, Position position) {}
+
+    /**
+     * Publish one update, retaining it against its event if the bus refuses it.
+     *
+     * <p>The failure handling lives here rather than in {@link #emit} so that the retained item is
+     * paired with the event that caused it: republication must be able to move that event from
+     * {@code BOOKED} to {@code PUBLISHED}, and a bare {@link Position} cannot say which event it
+     * came from.
+     *
+     * @return whether it reached the bus
+     */
+    private boolean attempt(String eventId, Position position) {
         try {
-            publish(positionTopic, position);
+            emit(position);
+            return true;
         } catch (RuntimeException failed) {
             publishFailures++;
-            unpublished.add(position);
+            unpublished.add(new Pending(eventId, position));
             log.warn(name() + ": booked but failed to publish " + position.accountingKey()
                     + " at " + position.positionTime() + ": " + failed
-                    + ". The booking stands and the update is retained for republication; a "
-                    + "redelivery of the same event would be a duplicate and republish nothing.");
+                    + ". The booking stands and the update is retained; the event remains BOOKED "
+                    + "rather than PUBLISHED, so what a subscriber is missing stays answerable.");
+            return false;
         }
     }
 
@@ -222,22 +260,26 @@ public class PositionManagerActor extends AbstractActor {
      * point that never happened, and would lose the intermediate ones entirely.
      */
     public List<Position> unpublished() {
-        return List.copyOf(unpublished);
+        return unpublished.stream().map(Pending::position).toList();
     }
 
     /**
      * Try again to publish what was retained, oldest first.
      *
-     * @return how many were published; those that fail again stay retained, in order
+     * <p>Each success moves its event to {@code PUBLISHED}, so the ledger and the subscribers agree
+     * afterwards. Those that fail again stay retained, in order.
+     *
+     * @return how many were published
      */
     public int republishUnpublished() {
-        List<Position> pending = List.copyOf(unpublished);
+        List<Pending> pending = List.copyOf(unpublished);
         unpublished.clear();
         int published = 0;
-        for (Position p : pending) {
-            long before = publishFailures;
-            emit(p);                      // re-retains it on failure, preserving order
-            if (publishFailures == before) published++;
+        for (Pending item : pending) {
+            if (attempt(item.eventId(), item.position())) {   // re-retains on failure, in order
+                manager.markPublished(item.eventId());
+                published++;
+            }
         }
         return published;
     }
@@ -253,7 +295,7 @@ public class PositionManagerActor extends AbstractActor {
      * state, which belongs with the journal (D4b).
      */
     private long publishFailures;
-    private final List<Position> unpublished = new ArrayList<>();
+    private final List<Pending> unpublished = new ArrayList<>();
 
     public long publishFailureCount() { return publishFailures; }
 

@@ -29,7 +29,14 @@ import java.util.Optional;
  * than a defect, and each is worse than useless if dropped, because the position silently stops
  * matching the broker.
  *
- * <h2>Two kinds, stored separately, and the separation is load-bearing</h2>
+ * <h2>A view over the ledger, plus the incidents it cannot hold</h2>
+ *
+ * <p>Held-ness is not stored here. {@link EventLedger} is the one record of what happened to every
+ * received event, so {@link #isHeld} and {@link #held} read from it: an event cannot be held here
+ * and booked there, because there is only one there. What this class still owns is the incident
+ * store, because an incident's event id is exactly what is in doubt and so cannot key it.
+ *
+ * <h2>Two kinds, and the separation is load-bearing</h2>
  *
  * <p>{@link Kind#BLOCKED} is an event that could not be booked <em>yet</em>. It is keyed by its own
  * event id, so a feed redelivering it does not pile up records, it is retryable, and a successful
@@ -108,24 +115,18 @@ public final class Quarantine {
         }
     }
 
-    // Insertion-ordered so triage sees events in arrival order, which is release order.
-    private final Map<String, Entry> blocked = new LinkedHashMap<>();
+    private final EventLedger ledger;
+    // Insertion-ordered so triage sees incidents in the order they were recorded.
     private final Map<String, Entry> incidents = new LinkedHashMap<>();
     private long incidentCounter;
 
-    /**
-     * Hold an event that is not bookable yet, unless it is already held.
-     *
-     * @return {@code true} if it was taken, {@code false} if this event id is already blocked.
-     *         Reported rather than thrown: a feed redelivering a blocked event is normal, and
-     *         holding it twice would make the quarantine's own count a lie
-     */
-    public boolean holdBlocked(String eventId, String typeId, String sourceId, long eventTime,
-                               String reason, Datum payload) {
-        Objects.requireNonNull(eventId, "eventId");
-        Entry entry = new Entry(eventId, eventId, typeId, sourceId, eventTime, Kind.BLOCKED,
-                                reason, payload);
-        return blocked.putIfAbsent(eventId, entry) == null;
+    Quarantine(EventLedger ledger) {
+        this.ledger = Objects.requireNonNull(ledger, "ledger");
+    }
+
+    private static Entry blockedEntryOf(EventLedger.Entry e) {
+        return new Entry(e.eventId(), e.eventId(), e.typeId(), e.sourceId(), e.eventTime(),
+                         Kind.BLOCKED, e.detail(), e.payload());
     }
 
     /**
@@ -146,13 +147,13 @@ public final class Quarantine {
     }
 
     /**
-     * Whether this event id is currently blocked.
+     * Whether this event is currently held, read from the ledger.
      *
-     * <p>Asks only about {@code BLOCKED} entries, because that is the question callers mean: can
-     * this event still be booked later. An incident is not waiting on anything.
+     * <p>Asks only about held events, because that is the question callers mean: can this event
+     * still be booked later. An incident is not waiting on anything.
      */
     public boolean isHeld(String eventId) {
-        return blocked.containsKey(Objects.requireNonNull(eventId, "eventId"));
+        return ledger.isHeld(eventId);
     }
 
     /** Whether any incident was recorded against this claimed event id. */
@@ -162,41 +163,46 @@ public final class Quarantine {
                 .anyMatch(e -> e.claimedEventId().equals(claimedEventId));
     }
 
-    /** One record by its receipt id, from either store. */
+    /**
+     * One record by its receipt id.
+     *
+     * <p>A held event's receipt is its event id, and the ledger is consulted for it; an incident's
+     * is generated. Nothing can be both, because the two namespaces are different stores.
+     */
     public Optional<Entry> byReceipt(String receiptId) {
         Objects.requireNonNull(receiptId, "receiptId");
-        Entry e = blocked.get(receiptId);
-        return Optional.ofNullable(e != null ? e : incidents.get(receiptId));
-    }
-
-    /**
-     * Stop blocking an event. Package-private: resolution is the manager's operation.
-     *
-     * <p>Deliberately not public, and deliberately unable to touch incidents. An earlier version
-     * exposed a general {@code release}, which let a caller remove an entry and re-offer it, so a
-     * failed retry silently lost the record of why it was blocked; and because conflicts were
-     * stored under a derived event id, a successful booking could delete a conflict record it had
-     * nothing to do with.
-     */
-    boolean releaseBlocked(String eventId) {
-        return blocked.remove(Objects.requireNonNull(eventId, "eventId")) != null;
+        Entry incident = incidents.get(receiptId);
+        if (incident != null) return Optional.of(incident);
+        return ledger.entry(receiptId)
+                .filter(e -> e.state() == EventState.HELD)
+                .map(Quarantine::blockedEntryOf);
     }
 
     /** How many records are held, of both kinds. */
     public int size() {
-        return blocked.size() + incidents.size();
+        return ledger.countInState(EventState.HELD) + incidents.size();
     }
 
-    /** Every record, blocked first then incidents, each in arrival order. A copy. */
+    /** Every record, held first then incidents, each in arrival order. A copy. */
     public List<Entry> entries() {
-        List<Entry> all = new ArrayList<>(blocked.values());
+        List<Entry> all = new ArrayList<>(held());
         all.addAll(incidents.values());
         return all;
     }
 
     /** Only the entries a retry could clear. A copy, so a caller may retry while iterating. */
+    public List<Entry> held() {
+        List<Entry> out = new ArrayList<>();
+        for (EventLedger.Entry e : ledger.inState(EventState.HELD)) {
+            out.add(blockedEntryOf(e));
+        }
+        return out;
+    }
+
+    /** @deprecated use {@link #held()}; the name predates the ledger owning held-ness. */
+    @Deprecated
     public List<Entry> blockedEntries() {
-        return new ArrayList<>(blocked.values());
+        return held();
     }
 
     /** Only the records needing a person. A copy. */

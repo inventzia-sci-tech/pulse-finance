@@ -75,27 +75,23 @@ import java.util.function.Supplier;
 public final class PositionManager {
 
     private final InstrumentCatalog catalog;
-    private final Quarantine quarantine = new Quarantine();
     private final Map<AccountingIdentity, PositionTracker> trackers = new LinkedHashMap<>();
 
     /**
-     * Every event ever offered, by its id, for conflict detection.
+     * The one record of what happened to every received event: held, booked, published.
      *
      * <p>Manager-wide, and that is the point. The kernel's applied-id set lives on each tracker,
      * so an id reused with <em>different attribution</em> reaches a different tracker and is not a
-     * duplicate there at all: it books a second position out of nothing. Only a set held above the
-     * trackers can see that, which is why identity checking belongs at this boundary rather than
-     * in the kernel, whose simple per-tracker set stays unchanged.
+     * duplicate there at all: it books a second position out of nothing. Only a record held above
+     * the trackers can see that, which is why identity belongs at this boundary rather than in the
+     * kernel, whose simple per-tracker set stays unchanged.
      *
-     * <p>The payload is kept, not a hash, so a conflict is decided by equality rather than by a
-     * digest that could collide. It grows with the event stream, which is the memory cost of D4d's
-     * v1 decision to prune nothing; bounding it needs the same source sequence or redelivery
-     * contract that decision named.
+     * <p>Declared before {@link #quarantine}, which reads held-ness from it: the quarantine is a
+     * view plus an incident store, not a second place a held event could live.
      */
-    private final Map<String, Datum> offeredByEventId = new HashMap<>();
+    private final EventLedger ledger = new EventLedger();
 
-    /** Ids this manager has successfully booked, across every tracker. */
-    private final Set<String> appliedEventIds = new HashSet<>();
+    private final Quarantine quarantine = new Quarantine(ledger);
 
     public PositionManager() {
         this(new InstrumentCatalog());
@@ -319,6 +315,38 @@ public final class PositionManager {
         return Collections.unmodifiableMap(trackers);
     }
 
+    /**
+     * Where a received event has got to: {@code HELD}, {@code BOOKED} or {@code PUBLISHED}.
+     *
+     * <p>Empty means never received. Note that an event id can be {@code BOOKED} while incidents
+     * contend over it: an incident is not a state of an event id, because the identity is what is
+     * in doubt. See {@link #quarantine()} for those.
+     */
+    public Optional<EventState> stateOf(String eventId) {
+        return ledger.stateOf(eventId);
+    }
+
+    /** The lifecycle record, as a whole. */
+    public EventLedger ledger() {
+        return ledger;
+    }
+
+    /**
+     * Record that a booked event has been announced. Called by whatever owns the topic.
+     *
+     * <p>Published is a state here rather than a counter in the publisher, because a publication
+     * can fail after a booking succeeds and the difference must be visible afterwards: an event
+     * left {@code BOOKED} is one some subscriber never heard about.
+     */
+    public boolean markPublished(String eventId) {
+        return ledger.markPublished(eventId);
+    }
+
+    /** Events booked but never announced: the ones a subscriber is missing. */
+    public java.util.List<EventLedger.Entry> bookedButUnpublished() {
+        return ledger.inState(EventState.BOOKED);
+    }
+
     public Quarantine quarantine() {
         return quarantine;
     }
@@ -344,9 +372,8 @@ public final class PositionManager {
      */
     public Optional<IngestionResult> retry(String eventId) {
         Objects.requireNonNull(eventId, "eventId");
-        return quarantine.blockedEntries().stream()
-                .filter(en -> en.claimedEventId().equals(eventId))
-                .findFirst()
+        return ledger.entry(eventId)
+                .filter(en -> en.state() == EventState.HELD)
                 .map(en -> reoffer(en.payload()));
     }
 
@@ -357,9 +384,9 @@ public final class PositionManager {
      */
     public int retryAll() {
         int applied = 0;
-        // Blocked entries only. An incident is not waiting on anything a retry could change, and
+        // Held entries only. An incident is not waiting on anything a retry could change, and
         // re-offering one would merely record a second incident.
-        for (Quarantine.Entry entry : quarantine.blockedEntries()) {    // a copy
+        for (EventLedger.Entry entry : ledger.inState(EventState.HELD)) {    // a copy
             IngestionResult r = reoffer(entry.payload());
             if (r.wasApplied()) applied++;
         }
@@ -418,7 +445,7 @@ public final class PositionManager {
             return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
         }
 
-        Datum prior = offeredByEventId.get(h.eventId());
+        Datum prior = ledger.payloadOf(h.eventId()).orElse(null);
         if (prior != null && !prior.equals(payload)) {
             // An incident with its own receipt, because the event id is precisely what is in
             // dispute. Two conflicting payloads under one id are two things to reconcile, and
@@ -433,10 +460,9 @@ public final class PositionManager {
                                                        h.eventTime(), reason, payload);
             return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
         }
-        if (appliedEventIds.contains(h.eventId())) {
+        if (ledger.isBooked(h.eventId())) {
             return Optional.of(IngestionResult.duplicate(h.eventId()));
         }
-        offeredByEventId.putIfAbsent(h.eventId(), payload);
 
         // Last, and after recording: the routing key must agree with the identity fields beside
         // it. Recorded first so that a corrected resend of a malformed event is seen as what it
@@ -499,11 +525,12 @@ public final class PositionManager {
         }
         if (!applied) {
             // The kernel had it already while this manager did not: possible after a restore.
-            appliedEventIds.add(h.eventId());
+            ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
             return IngestionResult.duplicate(h.eventId());
         }
-        appliedEventIds.add(h.eventId());
-        quarantine.releaseBlocked(h.eventId());  // booked, so it must no longer read as held
+        // One transition, so held-and-booked cannot both be true: the ledger is the only place
+        // either is recorded, and it refuses to move backwards.
+        ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
         return IngestionResult.applied(
                 new PositionUpdate(identity, h.eventTime(), positionPoint));
     }
@@ -564,7 +591,7 @@ public final class PositionManager {
 
     private IngestionResult hold(Datum payload, String eventId, String typeId, String sourceId,
                                  long eventTime, String reason) {
-        quarantine.holdBlocked(eventId, typeId, sourceId, eventTime, reason, payload);
+        ledger.hold(eventId, typeId, sourceId, eventTime, reason, payload);
         return IngestionResult.quarantined(reason);
     }
 }
