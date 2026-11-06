@@ -19,7 +19,13 @@ from inventzia.pulse.beacon.core.crosslanguage.cross_language_streamer import Cr
 from inventzia.pulse.beacon.core.gateway import BeaconGateway
 from inventzia.pulse.finance.schemas.position import Position
 
-KEY = "CL"
+#: Position's routing key is the accounting identity, not the instrument: Beacon routes
+#: one-to-one per (topic, key), so keying on the instrument alone would admit a single publisher
+#: per instrument and two strategies holding CL would contend for one slot.
+STRATEGY = "alpha"
+PORTFOLIO = "book1"
+INSTRUMENT = "CL"
+KEY = f"{STRATEGY}|{PORTFOLIO}|{INSTRUMENT}"
 START = 1_283_630_000_000
 #: 123456789.12 is the value a float path destroys ($2.88 lost), so a regression would be obvious
 #: rather than merely imprecise.
@@ -36,7 +42,8 @@ class PositionFeed(BeaconGateway):
     def produce(self):
         for when, size, vwap in ROWS:
             yield "finance.positions", Position(
-                instrumentId=KEY, positionTime=when, signedPosition=size,
+                accountingKey=KEY, strategyId=STRATEGY, portfolioId=PORTFOLIO,
+                instrumentId=INSTRUMENT, positionTime=when, signedPosition=size,
                 positionVwap=vwap, positionPoint="ID_TRD")
 
 

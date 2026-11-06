@@ -47,6 +47,10 @@ description: >
                         holds. Any other value of positionVwap on a flat Position is
                         meaningless rather than wrong, and must be ignored.
 
+  Still v1 rather than v2 after gaining the accounting identity: nothing consumes it yet, so there
+  is no deployed reader a version bump would protect. The provider's fingerprint changes either
+  way, and that is what actually detects a mismatch between two runtimes.
+
   Note that this datum is a published view, not a recovery record. Restoring a tracker
   needs its cumulative totals, reporting baseline and applied execution ids, none of which
   are here - see PositionSnapshot and PositionTracker.restore. Treating a Position as a
@@ -56,13 +60,46 @@ x-version: 1
 
 properties:
 
+  accountingKey:
+    type: string
+    description: >
+      The routing key: the canonical encoding of the accounting identity triple
+      (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost and
+      EventVoid carry. See AccountingIdentity for the encoding.
+
+      This replaced instrumentId as the key. The original kept positions apart by encoding the
+      strategy in the topic name (POS-STATE-PUB_<strategyId>), and this schema was written before
+      D4a made the identity triple explicit, so it inherited instrumentId as its key. But Beacon
+      routes one-to-one per (topic, key), so keying on the instrument alone allows exactly one
+      publisher per instrument on a topic: two strategies holding CL would contend for one routing
+      slot, and their published positions would be indistinguishable from one another. Changed
+      while this schema is unpublished and nothing consumes it, which is the cheapest it will be.
+    x-datum-key: true                    # routing key: the accounting identity
+
+  strategyId:
+    type: string
+    description: >
+      The strategy whose position this is. One component of the accounting identity (D4a).
+
+      Carried as its own field rather than only folded into accountingKey, so a consumer can
+      filter and group without parsing the key. The manager keys its trackers by the full triple;
+      this is that identity surviving into the published view instead of being discarded at the
+      last step.
+
+  portfolioId:
+    type: string
+    description: >
+      The portfolio whose position this is. One component of the accounting identity (D4a).
+
   instrumentId:
     type: string
     description: >
-      Instrument identifier. The old position manager keyed its trackers by the fill's
-      datum key, falling back to the fill's instrument id when the key was not a known
-      security for the strategy.
-    x-datum-key: true                    # routing key: the instrument
+      Instrument identifier, and one component of the accounting identity. No longer the routing
+      key: see accountingKey above.
+
+      The old position manager keyed its trackers by the fill's datum key, falling back to the
+      fill's instrument id when the key was not a known security for the strategy. Here identity
+      and routing are the same explicit triple, so no fallback is needed.
 
   positionTime:
     type: integer
@@ -104,6 +141,9 @@ properties:
       a generator limitation, not a modelling choice.
 
 required:
+  - accountingKey
+  - strategyId
+  - portfolioId
   - instrumentId
   - positionTime
   - signedPosition

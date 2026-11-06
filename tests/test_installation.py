@@ -167,7 +167,8 @@ from inventzia.pulse.data.datum.codec import to_tagged_json, from_tagged_json
 from inventzia.pulse.finance.schemas.position import Position
 
 VWAP = Decimal("68.47")
-sent = Position(instrumentId="CL", positionTime=1283630000000,
+sent = Position(accountingKey="alpha|book1|CL", strategyId="alpha", portfolioId="book1",
+                instrumentId="CL", positionTime=1283630000000,
                 signedPosition=100, positionVwap=VWAP, positionPoint="ID_TRD")
 
 # 1. Python -> wire
@@ -179,13 +180,15 @@ assert '"com.inventzia.pulse.finance.schemas.Position"' in envelope, envelope
 Codec = jpype.JClass("com.inventzia.pulse.data.datum.DatumCodec")
 codec = Codec.instance()
 received = codec.fromTaggedJson(envelope)
-assert str(received.getDatumKey()) == "CL", received.getDatumKey()
+assert str(received.getDatumKey()) == "alpha|book1|CL", received.getDatumKey()
+assert str(received.strategyId()) == "alpha", received.strategyId()
 assert Decimal(str(received.positionVwap())) == VWAP, received.positionVwap()
 
 # 3. Java derives a new datum and sends it back
 PositionJ = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
 BigDecimal = jpype.JClass("java.math.BigDecimal")
-derived = PositionJ(received.instrumentId(), received.positionTime(),
+derived = PositionJ(received.accountingKey(), received.strategyId(), received.portfolioId(),
+                    received.instrumentId(), received.positionTime(),
                     jpype.JLong(-50), received.positionVwap().add(BigDecimal("0.01")), "EOD")
 back = str(codec.toTaggedJson(derived))
 
@@ -245,7 +248,8 @@ for required in ("com.inventzia.pulse.finance", "com.acme.telemetry"):
 BigDecimal = jpype.JClass("java.math.BigDecimal")
 Position = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
 Widget = jpype.JClass("com.acme.telemetry.schemas.WidgetReading")
-pos = Position("CL", jpype.JLong(1), jpype.JLong(-5), BigDecimal("68.47"), "EOD")
+pos = Position("alpha|book1|CL", "alpha", "book1", "CL",
+               jpype.JLong(1), jpype.JLong(-5), BigDecimal("68.47"), "EOD")
 wid = Widget("W-1", jpype.JLong(2), BigDecimal("0.000000000001"))
 assert Decimal(str(pos.positionVwap())) == Decimal("68.47")
 assert Decimal(str(wid.value())) == Decimal("0.000000000001")

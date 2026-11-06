@@ -52,7 +52,8 @@ class FinanceDatumTypeProviderTest {
     void aFinanceDatumReportsItsOwnTypeIdThroughTheRegistry() {
         // The reverse lookup: this is what stops a producer emitting an envelope whose typeId
         // no runtime can decode.
-        Position p = new Position("CL", 1_283_630_000_000L, 100L,
+        Position p = new Position("alpha|book1|CL", "alpha", "book1", "CL",
+                1_283_630_000_000L, 100L,
                 new BigDecimal("68.47"), "ID_TRD");
 
         assertThat(DatumTypeRegistry.defaultRegistry().typeIdOf(p))
@@ -84,11 +85,16 @@ class FinanceDatumTypeProviderTest {
 
     @Test
     void theRoutingFieldsAreTheOnesTheSchemaDeclared() {
-        assertThat(Position.DATUM_KEY_FIELD).isEqualTo("instrumentId");
+        // The key is the accounting identity, not the instrument. It was instrumentId until the
+        // actor work showed that Beacon's one-to-one (topic, key) routing then admits a single
+        // publisher per instrument, so two strategies holding CL would contend for one slot and
+        // publish indistinguishable payloads.
+        assertThat(Position.DATUM_KEY_FIELD).isEqualTo("accountingKey");
         assertThat(Position.DATUM_TIME_FIELD).isEqualTo("positionTime");
 
-        Position p = new Position("CL", 42L, -5L, new BigDecimal("68.47"), "EOD");
-        assertThat(p.getDatumKey()).isEqualTo("CL");
+        Position p = new Position("alpha|book1|CL", "alpha", "book1", "CL",
+                42L, -5L, new BigDecimal("68.47"), "EOD");
+        assertThat(p.getDatumKey()).isEqualTo("alpha|book1|CL");
         assertThat(p.getDatumTime()).isEqualTo(42L);
         assertThat(p.positionVwap())
                 .as("decimal, not double: the whole point of the port")

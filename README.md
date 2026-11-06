@@ -44,8 +44,8 @@ clears. What throws is a defect in our own code or data.
 
 | Type | |
 |---|---|
-| `PositionManager` | `accept` per datum type: `Execution`, `Cost`, `EventVoid`, `Instrument`. Also performs the currency check for trades, which the kernel's `applyTrade` deliberately does not do |
-| `Quarantine` | events that arrived, are real, and cannot be booked yet. Receipt is tracked separately from the kernel's applied-id set: held is not applied. Not durable until the journal exists (D4b) |
+| `PositionManager` | `accept` per datum type: `Execution`, `Cost`, `EventVoid`, `Instrument`. Holds the manager-wide event-id map that the per-tracker kernel set cannot replace, performs the currency check `applyTrade` omits, refuses an accounting-spec change once a tracker exists, and translates the kernel's refusals into held events |
+| `Quarantine` | events that arrived, are real, and cannot be booked yet. Receipt is tracked separately from the kernel's applied-id set: held is not applied. Resolution is the manager's operation (`retry`, `retryAll`), so held and booked can never both be true of one id. **In-memory: a restart loses held events, which blocks reliable live recovery until the journal exists (D4b)** |
 | `IngestionResult` | `APPLIED`, `IGNORED_DUPLICATE` or `QUARANTINED`, with a reason someone triaging can act on |
 | `PositionManagerActor` | the pulse-beacon binding: dispatches each payload to the matching `accept`, publishes a `Position` after an applied booking, counts what was not applied. Publication is optional; without a topic it books and publishes nothing |
 

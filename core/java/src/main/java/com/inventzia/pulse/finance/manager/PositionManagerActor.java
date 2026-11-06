@@ -51,15 +51,13 @@ import java.util.Optional;
  * <p>Publication is optional. Constructed without a topic, this actor books and publishes nothing,
  * which is useful and is the configuration the tests mostly use.
  *
- * <p>When a topic is given, there is a limitation worth stating plainly rather than discovering
- * later. {@link Position#DATUM_KEY_FIELD} is {@code instrumentId}, while {@link Execution} and its
- * siblings key on {@code accountingKey}, the canonical encoding of the identity triple. Beacon's
- * routing is one-to-one per {@code (topic, key)}, so on a single topic only one publisher per
- * instrument can exist: two strategies holding CL would collide. {@code Position} was specified
- * before that decision was taken, and the fix is for it to carry an {@code accountingKey} as the
- * event types do, which is cheap while the schema is at v1 and unpublished. Until then, a
- * deployment publishing positions for more than one strategy needs a topic per strategy, which is
- * the implicit dependence on naming that D4a removed from the inputs.
+ * <p>A published {@link Position} carries the full accounting identity: the same
+ * {@code accountingKey} the input events are routed by, plus {@code strategyId},
+ * {@code portfolioId} and {@code instrumentId} as separate fields. That matters because Beacon
+ * routes one-to-one per {@code (topic, key)}: an earlier version of the schema keyed on
+ * {@code instrumentId} alone, so one topic admitted a single publisher per instrument and two
+ * strategies holding CL produced indistinguishable payloads. The identity the manager keeps
+ * internally now survives into the published view rather than being discarded at the last step.
  *
  * <h2>What a quarantined event does here, for now</h2>
  *
@@ -134,7 +132,7 @@ public class PositionManagerActor extends AbstractActor {
         if (r.wasApplied()) {
             publishPosition(new AccountingIdentity(e.strategyId(), e.portfolioId(),
                                                    e.instrumentId()),
-                            e.instrumentId(), e.eventTime(), positionPoint);
+                            e.eventTime(), positionPoint);
         }
         return r;
     }
@@ -144,7 +142,7 @@ public class PositionManagerActor extends AbstractActor {
         if (r.wasApplied()) {
             publishPosition(new AccountingIdentity(c.strategyId(), c.portfolioId(),
                                                    c.instrumentId()),
-                            c.instrumentId(), c.eventTime(), positionPoint);
+                            c.eventTime(), positionPoint);
         }
         return r;
     }
@@ -157,8 +155,8 @@ public class PositionManagerActor extends AbstractActor {
      * committing, and an absent VWAP publishes as zero, with {@code signedPosition} being how a
      * reader tells "flat" from "acquired at zero".
      */
-    private void publishPosition(AccountingIdentity identity, String instrumentId,
-                                 long eventTime, String positionPoint) {
+    private void publishPosition(AccountingIdentity identity, long eventTime,
+                                 String positionPoint) {
         if (positionTopic == null) {
             return;
         }
@@ -168,7 +166,10 @@ public class PositionManagerActor extends AbstractActor {
         }
         PositionTracker t = tracker.get();
         emit(new Position(
-                instrumentId,
+                identity.key(),
+                identity.strategyId(),
+                identity.portfolioId(),
+                identity.instrumentId(),
                 eventTime,
                 t.signedPosition().longValueExact(),
                 t.vwap().orElse(BigDecimal.ZERO),
@@ -184,8 +185,30 @@ public class PositionManagerActor extends AbstractActor {
      * thing under test is the projection from tracker to datum rather than the bus.
      */
     protected void emit(Position position) {
-        publish(positionTopic, position);
+        try {
+            publish(positionTopic, position);
+        } catch (RuntimeException failed) {
+            publishFailures++;
+            log.warn(name() + ": booked but failed to publish " + position.accountingKey()
+                    + " at " + position.positionTime() + ": " + failed
+                    + ". The booking stands; this position point is lost, and a redelivery of the "
+                    + "same event will be a duplicate and republish nothing.");
+        }
     }
+
+    /**
+     * Publication failures, which are <b>not</b> repaired by redelivery.
+     *
+     * <p>Booking precedes publication deliberately: publishing a position the kernel had not
+     * accepted would announce state that does not exist. The consequence is that a publication
+     * that fails after a successful booking is lost, because a redelivery of the same event is
+     * correctly classified as a duplicate and republishes nothing. Counted rather than hidden, so
+     * a run can be seen to have under-published; repairing it properly means republishing from
+     * state, which belongs with the journal (D4b).
+     */
+    private long publishFailures;
+
+    public long publishFailureCount() { return publishFailures; }
 
     private <P extends Datum> void record(IngestionResult r, Topic<P> topic, P payload) {
         switch (r.kind()) {

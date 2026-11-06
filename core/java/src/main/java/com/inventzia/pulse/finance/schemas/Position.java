@@ -47,12 +47,16 @@ import java.util.Objects;
  *                       holds. Any other value of positionVwap on a flat Position is
  *                       meaningless rather than wrong, and must be ignored.
  * 
+ * Still v1 rather than v2 after gaining the accounting identity: nothing consumes it yet, so there is no deployed reader a version bump would protect. The provider's fingerprint changes either way, and that is what actually detects a mismatch between two runtimes.
  * Note that this datum is a published view, not a recovery record. Restoring a tracker needs its cumulative totals, reporting baseline and applied execution ids, none of which are here - see PositionSnapshot and PositionTracker.restore. Treating a Position as a checkpoint would silently reset PnL and re-admit already-applied fills.
  *
  * <p>Type ID: {@value #TYPE_ID}
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record Position(
+    @JsonProperty(value = "accountingKey", required = true) String accountingKey,
+    @JsonProperty(value = "strategyId", required = true) String strategyId,
+    @JsonProperty(value = "portfolioId", required = true) String portfolioId,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
     @JsonProperty(value = "positionTime", required = true) long positionTime,
     @JsonProperty(value = "signedPosition", required = true) long signedPosition,
@@ -61,6 +65,9 @@ public record Position(
 ) implements Datum {
 
     public Position {
+        accountingKey = Objects.requireNonNull(accountingKey, "accountingKey");
+        strategyId = Objects.requireNonNull(strategyId, "strategyId");
+        portfolioId = Objects.requireNonNull(portfolioId, "portfolioId");
         instrumentId = Objects.requireNonNull(instrumentId, "instrumentId");
         positionVwap = Objects.requireNonNull(positionVwap, "positionVwap");
         positionPoint = Objects.requireNonNull(positionPoint, "positionPoint");
@@ -70,10 +77,10 @@ public record Position(
     public static final int    TYPE_VERSION = 1;
 
     /** Record component carrying the routing key ({@code x-datum-key}). */
-    public static final String DATUM_KEY_FIELD  = "instrumentId";
+    public static final String DATUM_KEY_FIELD  = "accountingKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
     public static final String DATUM_TIME_FIELD = "positionTime";
 
-    @Override public String getDatumKey()  { return instrumentId; }
+    @Override public String getDatumKey()  { return accountingKey; }
     @Override public long   getDatumTime() { return positionTime; }
 }

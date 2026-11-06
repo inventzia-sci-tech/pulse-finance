@@ -24,10 +24,14 @@ import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import java.math.BigDecimal;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Owns a collection of {@link PositionTracker}s and books events into them.
@@ -74,6 +78,25 @@ public final class PositionManager {
     private final Quarantine quarantine = new Quarantine();
     private final Map<AccountingIdentity, PositionTracker> trackers = new LinkedHashMap<>();
 
+    /**
+     * Every event ever offered, by its id, for conflict detection.
+     *
+     * <p>Manager-wide, and that is the point. The kernel's applied-id set lives on each tracker,
+     * so an id reused with <em>different attribution</em> reaches a different tracker and is not a
+     * duplicate there at all: it books a second position out of nothing. Only a set held above the
+     * trackers can see that, which is why identity checking belongs at this boundary rather than
+     * in the kernel, whose simple per-tracker set stays unchanged.
+     *
+     * <p>The payload is kept, not a hash, so a conflict is decided by equality rather than by a
+     * digest that could collide. It grows with the event stream, which is the memory cost of D4d's
+     * v1 decision to prune nothing; bounding it needs the same source sequence or redelivery
+     * contract that decision named.
+     */
+    private final Map<String, Datum> offeredByEventId = new HashMap<>();
+
+    /** Ids this manager has successfully booked, across every tracker. */
+    private final Set<String> appliedEventIds = new HashSet<>();
+
     public PositionManager() {
         this(new InstrumentCatalog());
     }
@@ -98,7 +121,30 @@ public final class PositionManager {
      * @return whether this became the effective description
      */
     public boolean accept(Instrument instrument) {
+        Objects.requireNonNull(instrument, "instrument");
+        InstrumentSpec incoming = InstrumentCatalog.toSpec(instrument);   // validates first
+        Optional<InstrumentSpec> inForce = catalog.specFor(instrument.instrumentId());
+
+        if (inForce.isPresent() && !inForce.get().equals(incoming)
+                && hasTrackerFor(instrument.instrumentId())) {
+            throw new IllegalStateException(
+                    "instrument '" + instrument.instrumentId() + "' already has open accounting "
+                    + "and its accounting spec would change: in force " + inForce.get()
+                    + ", incoming " + incoming + ". Refused, because a tracker keeps the spec it "
+                    + "was created with while validation would use the new one, so fills would be "
+                    + "checked against a multiplier or currency the arithmetic is not using. "
+                    + "Replacing the tracker's spec silently would be worse: every figure already "
+                    + "booked was computed under the old one. Changing an accounting spec needs an "
+                    + "explicit migration that rebuilds affected trackers, which does not exist "
+                    + "yet. Descriptive changes are accepted, since they leave the spec equal.");
+        }
         return catalog.accept(instrument);
+    }
+
+    /** Whether any tracker holds accounting for this instrument, under any strategy. */
+    private boolean hasTrackerFor(String instrumentId) {
+        return trackers.keySet().stream()
+                .anyMatch(id -> id.instrumentId().equals(instrumentId));
     }
 
     // ------------------------------------------------------------------
@@ -115,11 +161,12 @@ public final class PositionManager {
      */
     public IngestionResult accept(Execution e) {
         Objects.requireNonNull(e, "execution");
+        EventHeader h = new EventHeader(e.eventId(), Execution.TYPE_ID, e.sourceId(),
+                                        e.eventTime(), e.accountingKey(), e.strategyId(),
+                                        e.portfolioId(), e.instrumentId());
 
-        Optional<IngestionResult> rejected = checkIdentity(
-                e, e.accountingKey(), e.strategyId(), e.portfolioId(), e.instrumentId(),
-                e.eventId(), Execution.TYPE_ID, e.sourceId(), e.eventTime());
-        if (rejected.isPresent()) return rejected.get();
+        Optional<IngestionResult> settled = preCheck(h, e);
+        if (settled.isPresent()) return settled.get();
 
         Optional<Side> side = parseSide(e.side());
         if (side.isEmpty()) {
@@ -154,16 +201,21 @@ public final class PositionManager {
                     + "the rebate policy is open");
         }
 
-        PositionTracker tracker = trackerFor(identityOf(e.strategyId(), e.portfolioId(),
-                                                        e.instrumentId()), spec.get());
-        BigDecimal quantity = BigDecimal.valueOf(e.quantity());
-        var outcome = e.commission() == null
-                ? tracker.applyTrade(side.get(), quantity, e.price(), e.eventId())
-                : tracker.applyTrade(side.get(), quantity, e.price(), e.commission(), e.eventId());
+        AccountingIdentity identity = identityOf(e.strategyId(), e.portfolioId(),
+                                                 e.instrumentId());
+        Optional<IngestionResult> drift = checkSpecAgreement(h, e, identity, spec.get());
+        if (drift.isPresent()) return drift.get();
 
-        return outcome.kind() == com.inventzia.pulse.finance.position.TradeOutcome.Kind.IGNORED_DUPLICATE
-                ? IngestionResult.duplicate(e.eventId())
-                : IngestionResult.applied();
+        PositionTracker tracker = trackerFor(identity, spec.get());
+        BigDecimal quantity = BigDecimal.valueOf(e.quantity());
+        return book(h, e, () -> {
+            var outcome = e.commission() == null
+                    ? tracker.applyTrade(side.get(), quantity, e.price(), e.eventId())
+                    : tracker.applyTrade(side.get(), quantity, e.price(), e.commission(),
+                                         e.eventId());
+            return outcome.kind()
+                    != com.inventzia.pulse.finance.position.TradeOutcome.Kind.IGNORED_DUPLICATE;
+        });
     }
 
     /**
@@ -177,11 +229,12 @@ public final class PositionManager {
      */
     public IngestionResult accept(Cost c) {
         Objects.requireNonNull(c, "cost");
+        EventHeader h = new EventHeader(c.eventId(), Cost.TYPE_ID, c.sourceId(), c.eventTime(),
+                                        c.accountingKey(), c.strategyId(), c.portfolioId(),
+                                        c.instrumentId());
 
-        Optional<IngestionResult> rejected = checkIdentity(
-                c, c.accountingKey(), c.strategyId(), c.portfolioId(), c.instrumentId(),
-                c.eventId(), Cost.TYPE_ID, c.sourceId(), c.eventTime());
-        if (rejected.isPresent()) return rejected.get();
+        Optional<IngestionResult> settled = preCheck(h, c);
+        if (settled.isPresent()) return settled.get();
 
         Optional<InstrumentSpec> spec = catalog.specFor(c.instrumentId());
         if (spec.isEmpty()) {
@@ -202,10 +255,13 @@ public final class PositionManager {
                     + "Explanation given: " + c.explanation());
         }
 
-        PositionTracker tracker = trackerFor(identityOf(c.strategyId(), c.portfolioId(),
-                                                        c.instrumentId()), spec.get());
-        boolean applied = tracker.applyFeeInCurrency(c.amount(), c.currency(), c.eventId());
-        return applied ? IngestionResult.applied() : IngestionResult.duplicate(c.eventId());
+        AccountingIdentity identity = identityOf(c.strategyId(), c.portfolioId(),
+                                                 c.instrumentId());
+        Optional<IngestionResult> drift = checkSpecAgreement(h, c, identity, spec.get());
+        if (drift.isPresent()) return drift.get();
+
+        PositionTracker tracker = trackerFor(identity, spec.get());
+        return book(h, c, () -> tracker.applyFeeInCurrency(c.amount(), c.currency(), c.eventId()));
     }
 
     /**
@@ -223,6 +279,12 @@ public final class PositionManager {
      */
     public IngestionResult accept(EventVoid v) {
         Objects.requireNonNull(v, "eventVoid");
+        EventHeader h = new EventHeader(v.eventId(), EventVoid.TYPE_ID, v.sourceId(),
+                                        v.eventTime(), v.accountingKey(), v.strategyId(),
+                                        v.portfolioId(), v.instrumentId());
+        Optional<IngestionResult> settled = preCheck(h, v);
+        if (settled.isPresent()) return settled.get();
+
         return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
                 "voids require replay with exclusion, which needs the journal (D4b). Voiding '"
                 + v.voidedEventId() + "' of type " + v.voidedTypeId()
@@ -258,6 +320,173 @@ public final class PositionManager {
     // ------------------------------------------------------------------
     // Internal
     // ------------------------------------------------------------------
+
+    /**
+     * Retry a held event, now that whatever blocked it may have changed.
+     *
+     * <p>Resolution is the manager's operation, not the quarantine's, because only this class
+     * knows whether a retry succeeded. The entry is removed when the booking is applied and kept
+     * when it is not, so a held event and a booked event can never both be true of one id, which
+     * they previously could: an unknown-instrument fill that was quarantined and later redelivered
+     * was applied and still showed as held.
+     *
+     * @return the outcome of re-offering it, or empty if that id is not held
+     */
+    public Optional<IngestionResult> retry(String eventId) {
+        Objects.requireNonNull(eventId, "eventId");
+        return quarantine.entries().stream()
+                .filter(en -> en.eventId().equals(eventId))
+                .findFirst()
+                .map(en -> reoffer(en.payload()));
+    }
+
+    /**
+     * Retry every held event, in the order they arrived.
+     *
+     * @return how many became applied
+     */
+    public int retryAll() {
+        int applied = 0;
+        for (Quarantine.Entry entry : quarantine.entries()) {       // entries() is a copy
+            IngestionResult r = reoffer(entry.payload());
+            if (r.wasApplied()) applied++;
+        }
+        return applied;
+    }
+
+    private IngestionResult reoffer(Datum payload) {
+        if (payload instanceof Execution e) return accept(e);
+        if (payload instanceof Cost c) return accept(c);
+        if (payload instanceof EventVoid v) return accept(v);
+        throw new IllegalStateException(
+                "a held payload of type " + payload.getClass().getName() + " has no retry path; "
+                + "every type this manager can quarantine must be one it can also re-offer");
+    }
+
+    // ------------------------------------------------------------------
+    // Internal
+    // ------------------------------------------------------------------
+
+    /** The fields every bookable event carries, so the checks below need one parameter. */
+    private record EventHeader(String eventId, String typeId, String sourceId, long eventTime,
+                               String accountingKey, String strategyId, String portfolioId,
+                               String instrumentId) {}
+
+    /**
+     * The checks that apply to every event before any type-specific validation.
+     *
+     * <p>Three things, in this order, and the order matters.
+     *
+     * <p><b>A usable event id.</b> It is the key of everything below, and the kernel would throw
+     * on a blank one, so it is checked here where a bad one can be held instead.
+     *
+     * <p><b>A changed payload under a seen id is a conflict, not a duplicate.</b> Previously the
+     * second of two events sharing an id was reported as a harmless redelivery whatever it
+     * contained, so a venue resending a fill with a corrected quantity was discarded in silence.
+     * Worse, with different attribution it was not a duplicate at all: the kernel's applied-id set
+     * is per tracker, so the id landed on a <em>second</em> tracker and booked a position that
+     * never existed. Both need a set held above the trackers, which is what
+     * {@code offeredByEventId} is.
+     *
+     * <p><b>An identical redelivery of something already applied is benign.</b> Reported as a
+     * duplicate without troubling the kernel.
+     *
+     * @return a settled outcome, or empty to continue with validation
+     */
+    private Optional<IngestionResult> preCheck(EventHeader h, Datum payload) {
+        if (h.eventId() == null || h.eventId().isBlank()) {
+            // Cannot be quarantined either: the quarantine is keyed by event id. This is the one
+            // external-input case with nowhere to put the event, so it is reported and dropped,
+            // which is why the datum schemas make the id required.
+            return Optional.of(IngestionResult.quarantined(
+                    "event id is blank, so the event can be neither booked nor held: the "
+                    + "quarantine is keyed by it. Type " + h.typeId() + " from source '"
+                    + h.sourceId() + "'"));
+        }
+
+        Datum prior = offeredByEventId.get(h.eventId());
+        if (prior != null && !prior.equals(payload)) {
+            return Optional.of(hold(payload, h.eventId() + "#conflict", h.typeId(), h.sourceId(),
+                    h.eventTime(),
+                    "event id '" + h.eventId() + "' was already seen carrying a different "
+                    + "payload. A redelivery must be identical; a changed event under one identity "
+                    + "is a conflict only its publisher can resolve. Note this is not merely a "
+                    + "double count: with different attribution the kernel's per-tracker id set "
+                    + "would not recognise it at all, and it would book a second position. "
+                    + "Previously seen: " + prior + " | now: " + payload));
+        }
+        if (appliedEventIds.contains(h.eventId())) {
+            return Optional.of(IngestionResult.duplicate(h.eventId()));
+        }
+        offeredByEventId.putIfAbsent(h.eventId(), payload);
+
+        // Last, and after recording: the routing key must agree with the identity fields beside
+        // it. Recorded first so that a corrected resend of a malformed event is seen as what it
+        // is, a changed payload under one identity, rather than slipping through as a fresh event.
+        return checkIdentity(payload, h.accountingKey(), h.strategyId(), h.portfolioId(),
+                             h.instrumentId(), h.eventId(), h.typeId(), h.sourceId(),
+                             h.eventTime());
+    }
+
+    /**
+     * An existing tracker must still be using the spec the event was validated against.
+     *
+     * <p>Belt and braces behind {@link #accept(Instrument)}, which refuses a conflicting update in
+     * the first place. A tracker is created once with the spec in force at the time and keeps it,
+     * while validation reads the catalog's current entry, so without this the two could diverge
+     * and a fill would be checked against a multiplier the arithmetic is not using. Measured
+     * before the fix: a multiplier changed from 1 to 1000 between two fills left the catalog on
+     * 1000, the tracker on 1, and two purchases at 10 costing 20.
+     */
+    private Optional<IngestionResult> checkSpecAgreement(EventHeader h, Datum payload,
+                                                         AccountingIdentity identity,
+                                                         InstrumentSpec validatedAgainst) {
+        PositionTracker existing = trackers.get(identity);
+        if (existing != null && !existing.instrument().equals(validatedAgainst)) {
+            return Optional.of(hold(payload, h.eventId(), h.typeId(), h.sourceId(), h.eventTime(),
+                    "the tracker for " + identity.key() + " holds spec " + existing.instrument()
+                    + " while this event was validated against " + validatedAgainst
+                    + ". Booking it would apply arithmetic under one spec that was checked under "
+                    + "another. Changing an accounting spec needs a migration that rebuilds the "
+                    + "tracker; until then the event is held"));
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Apply a booking, translating the kernel's expected refusals into a held event.
+     *
+     * <p>This is what makes "external input never throws" true rather than aspirational. The
+     * kernel validates things this class cannot fully anticipate, the clearest being int64
+     * overflow: a position at {@code Long.MAX_VALUE} plus one more unit is refused by
+     * {@code requirePublishable}, and before this that {@code IllegalArgumentException} escaped
+     * the manager entirely. Beacon catches an actor's exception and continues the run, so such an
+     * event was neither booked nor recorded, leaving the manager quietly behind the feed.
+     *
+     * <p>{@link IllegalArgumentException} means the input was refused and is held.
+     * {@link IllegalStateException} is <b>not</b> caught: that is the reconciliation identity
+     * failing, which is a defect in the kernel rather than a property of the data, and the run
+     * must not continue past it.
+     *
+     * @param booking returns whether the kernel applied it, false meaning already applied there
+     */
+    private IngestionResult book(EventHeader h, Datum payload, Supplier<Boolean> booking) {
+        boolean applied;
+        try {
+            applied = booking.get();
+        } catch (IllegalArgumentException refused) {
+            return hold(payload, h.eventId(), h.typeId(), h.sourceId(), h.eventTime(),
+                    "the kernel refused this event: " + refused.getMessage());
+        }
+        if (!applied) {
+            // The kernel had it already while this manager did not: possible after a restore.
+            appliedEventIds.add(h.eventId());
+            return IngestionResult.duplicate(h.eventId());
+        }
+        appliedEventIds.add(h.eventId());
+        quarantine.release(h.eventId());        // booked, so it must no longer read as held
+        return IngestionResult.applied();
+    }
 
     /**
      * The routing key must agree with the identity fields beside it.

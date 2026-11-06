@@ -34,12 +34,19 @@ import java.util.Objects;
  * accounting has to be undone. This separation is why {@link #hold} reports a repeat rather than
  * holding the same event twice.
  *
- * <p><b>Not durable yet, and that is a known gap rather than an oversight.</b> The agreed design
- * requires receipt and release to be journalled, so a restart cannot lose held events or release
- * one twice. The journal does not exist, so this holds entries in memory and they are lost on
- * restart. What that costs is bounded and worth stating: a held event is one the feed can usually
- * redeliver, and nothing in the accounting depends on the quarantine's contents, since by
- * definition nothing here has been booked. Durability arrives with the journal (D4b).
+ * <p><b>Not durable, and that is a blocker rather than a rough edge.</b> The agreed design requires
+ * receipt and release to be journalled, so a restart cannot lose held events or release one twice.
+ * The journal does not exist, so entries live in memory and a restart loses them.
+ *
+ * <p>An earlier version of this note said the cost was bounded because "a held event is one the
+ * feed can usually redeliver". That is not a durability guarantee, and it was too comfortable a
+ * way to describe the gap. Redelivery depends on a venue's resend window, which the retention
+ * discussion (D4d) already concluded we cannot assume anything about without a stated contract. So
+ * the honest position is: losing the quarantine loses events that were real, were received, and
+ * were never booked, and nothing in the accounting records that they existed. What remains true is
+ * narrower, that nothing already booked is corrupted by the loss, since by definition nothing here
+ * was applied. Until the journal lands, this class is scaffolding adequate for development and not
+ * for reliable live recovery (D4b).
  *
  * <p><b>Clockless, like the kernel.</b> An entry records the event's own time, not the moment it
  * was held, because this class has no clock and should not acquire one: a dispatch timestamp
@@ -91,14 +98,18 @@ public final class Quarantine {
     }
 
     /**
-     * Release a held event, as the first step of resolving it.
+     * Stop holding an event. Package-private: resolution is the manager's operation.
      *
-     * <p>Releasing does not apply it: the caller re-offers it to the manager, which is what keeps
-     * application in one place rather than two.
+     * <p>Deliberately not public. An earlier version exposed this, which let a caller remove an
+     * entry and then re-offer it, so a failed retry silently lost the record of why it was
+     * blocked. Worse, nothing tied removal to a successful booking, so a redelivered event could
+     * be applied while still showing as held. Both are the manager's job to keep consistent, via
+     * {@code PositionManager.retry}, so the only way to empty an entry is through code that also
+     * knows whether the booking succeeded.
      *
      * @return the entry, or empty if it was not held
      */
-    public java.util.Optional<Entry> release(String eventId) {
+    java.util.Optional<Entry> release(String eventId) {
         return java.util.Optional.ofNullable(
                 byEventId.remove(Objects.requireNonNull(eventId, "eventId")));
     }
