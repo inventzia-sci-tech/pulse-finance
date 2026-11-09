@@ -17,6 +17,8 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
@@ -72,7 +74,8 @@ import java.util.Optional;
 public class PositionManagerActor extends AbstractActor {
 
     private final PositionManager manager;
-    private final Topic<Position> positionTopic;   // nullable: publication is optional
+    private final Topic<Position> positionTopic;        // nullable: publication is optional
+    private final Topic<PositionState> stateTopic;      // nullable, independently of the above
 
     private long applied;
     private long duplicates;
@@ -89,9 +92,21 @@ public class PositionManagerActor extends AbstractActor {
      *                      {@code null} to book without publishing. See the note on routing above
      */
     public PositionManagerActor(String name, PositionManager manager, Topic<Position> positionTopic) {
+        this(name, manager, positionTopic, null);
+    }
+
+    /**
+     * @param positionTopic where to publish the compact {@link Position}, or {@code null}
+     * @param stateTopic    where to publish the full {@link PositionState}, which is the only one
+     *                      carrying valuation, or {@code null}. Independent of the above: a
+     *                      deployment may want either, both or neither
+     */
+    public PositionManagerActor(String name, PositionManager manager,
+                                Topic<Position> positionTopic, Topic<PositionState> stateTopic) {
         super(name);
         this.manager = Objects.requireNonNull(manager, "manager");
         this.positionTopic = positionTopic;
+        this.stateTopic = stateTopic;
     }
 
     @Override
@@ -102,6 +117,25 @@ public class PositionManagerActor extends AbstractActor {
             record(publishIfApplied(c.eventId(), manager.accept(c)), topic, payload);
         } else if (payload instanceof EventVoid v) {
             record(manager.accept(v), topic, payload);
+        } else if (payload instanceof Quote q) {
+            MarkResult r = manager.accept(q);
+            switch (r.kind()) {
+                case ACCEPTED -> {
+                    marksAccepted++;
+                    // A new mark revalues every position in the instrument, so each gets a state
+                    // point explaining why: ID_MARK, the original's code for a mark-driven point.
+                    for (AccountingIdentity id : manager.identitiesHolding(q.instrumentId())) {
+                        publishState(id, PositionPoints.MARK, q.quoteTime());
+                    }
+                }
+                case SUPERSEDED -> marksSuperseded++;
+                case REJECTED -> {
+                    marksRejected++;
+                    log.warn(name() + ": rejected a quote for " + q.instrumentId() + " on '"
+                            + topic.name() + "': " + r.detail()
+                            + ". Not retained: the next quote supersedes it.");
+                }
+            }
         } else if (payload instanceof Instrument i) {
             // Reference data, not an event: it publishes no position and, unlike the event paths,
             // a malformed description throws rather than being quarantined. See
@@ -172,6 +206,8 @@ public class PositionManagerActor extends AbstractActor {
         if (r.update() != null) {
             boolean reached = publishPosition(r.update().identity(), r.update().eventTime(),
                                               r.update().positionPoint(), eventId);
+            publishState(r.update().identity(), r.update().positionPoint(),
+                         r.update().eventTime());
             if (reached) {
                 // Published is a state, not a tally: an event left BOOKED is one some subscriber
                 // never heard about, and that has to be answerable afterwards.
@@ -180,6 +216,59 @@ public class PositionManagerActor extends AbstractActor {
         }
         return r;
     }
+
+    /** Codes from the original's PositionPoint vocabulary, saying why a state point exists. */
+    private static final class PositionPoints {
+        static final String MARK = "ID_MARK";
+        private PositionPoints() {}
+    }
+
+    /**
+     * Publish the full {@link PositionState} for one position, valued at the mark in force.
+     *
+     * <p>Separate from the {@link Position} path on purpose. {@code Position} is the compact view
+     * the original published on every change; {@code PositionState} is the full one, and only it
+     * carries valuation. A deployment may subscribe to either or both, so publication of each is
+     * independently optional.
+     */
+    private boolean publishState(AccountingIdentity identity, String positionPoint,
+                                 long stateTime) {
+        if (stateTopic == null) {
+            return false;
+        }
+        return manager.positionStateFor(identity, positionPoint, stateTime)
+                .map(this::attemptState)
+                .orElse(false);
+    }
+
+    private boolean attemptState(PositionState state) {
+        try {
+            emitState(state);
+            return true;
+        } catch (RuntimeException failed) {
+            publishFailures++;
+            log.warn(name() + ": failed to publish state for " + state.accountingKey()
+                    + " at " + state.stateTime() + ": " + failed
+                    + ". A state point is a valuation snapshot rather than a booking, so it is not "
+                    + "retained for republication: the next mark or fill produces a fresher one.");
+            return false;
+        }
+    }
+
+    /**
+     * Hand a built {@link PositionState} to the bus. A seam, as {@link #emit} is.
+     */
+    protected void emitState(PositionState state) {
+        publish(stateTopic, state);
+    }
+
+    public long markAcceptedCount()   { return marksAccepted; }
+    public long markSupersededCount() { return marksSuperseded; }
+    public long markRejectedCount()   { return marksRejected; }
+
+    private long marksAccepted;
+    private long marksSuperseded;
+    private long marksRejected;
 
     /**
      * Publish the tracker's state as a {@link Position}.

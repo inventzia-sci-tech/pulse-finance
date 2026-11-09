@@ -19,7 +19,9 @@ package com.inventzia.pulse.finance.schemas;
 import com.inventzia.pulse.data.datum.DatumTypeBinding;
 import com.inventzia.pulse.data.datum.DatumTypeProvider;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
@@ -40,7 +42,9 @@ public final class FinanceDatumTypeProvider implements DatumTypeProvider {
     public Collection<DatumTypeBinding> bindings() {
         return List.of(
                 new DatumTypeBinding(Position.TYPE_ID, Position.TYPE_VERSION, Position.class),
+                new DatumTypeBinding(PositionState.TYPE_ID, PositionState.TYPE_VERSION, PositionState.class),
                 new DatumTypeBinding(EventVoid.TYPE_ID, EventVoid.TYPE_VERSION, EventVoid.class),
+                new DatumTypeBinding(Quote.TYPE_ID, Quote.TYPE_VERSION, Quote.class),
                 new DatumTypeBinding(Cost.TYPE_ID, Cost.TYPE_VERSION, Cost.class),
                 new DatumTypeBinding(Execution.TYPE_ID, Execution.TYPE_VERSION, Execution.class),
                 new DatumTypeBinding(Instrument.TYPE_ID, Instrument.TYPE_VERSION, Instrument.class)
@@ -49,6 +53,6 @@ public final class FinanceDatumTypeProvider implements DatumTypeProvider {
 
     @Override
     public Optional<String> manifest() {
-        return Optional.of("pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:e3333ee02d1a19b9f199b608947a072483fcd80dc8c316dc77cc3a407d7f034d;com.inventzia.pulse.finance.schemas.common.EventVoid:1:6a968ec8e8b15a4402f4efc74277e60d3775f51e01d3d2981cee10226ce4b74e;com.inventzia.pulse.finance.schemas.orderflow.Cost:1:fa9e11eb9530f25cc7625272d84507838f2832bccb4c6956de4269c9e2c1b55f;com.inventzia.pulse.finance.schemas.orderflow.Execution:1:03bde2494c10fc61d02675f81eccc17eae9cf6f5d671bb6f095b24cfbacc7af2;com.inventzia.pulse.finance.schemas.reference.Instrument:1:56589049cfd905c8e121613f57def472aa7556e1fb8d2dc58c45421b719e48d7");
+        return Optional.of("pdm1|com.inventzia.pulse.finance|com.inventzia.pulse.finance.schemas.Position:1:e3333ee02d1a19b9f199b608947a072483fcd80dc8c316dc77cc3a407d7f034d;com.inventzia.pulse.finance.schemas.PositionState:1:724afea294036f423acd1378d5f923471935e10069173967640592627a525898;com.inventzia.pulse.finance.schemas.common.EventVoid:1:6a968ec8e8b15a4402f4efc74277e60d3775f51e01d3d2981cee10226ce4b74e;com.inventzia.pulse.finance.schemas.marketdata.Quote:1:bba4917f2188bd3ea595ca2ebca5faf7c0ff704b6c0ccdc18418b6d282bd1810;com.inventzia.pulse.finance.schemas.orderflow.Cost:1:fa9e11eb9530f25cc7625272d84507838f2832bccb4c6956de4269c9e2c1b55f;com.inventzia.pulse.finance.schemas.orderflow.Execution:1:03bde2494c10fc61d02675f81eccc17eae9cf6f5d671bb6f095b24cfbacc7af2;com.inventzia.pulse.finance.schemas.reference.Instrument:1:56589049cfd905c8e121613f57def472aa7556e1fb8d2dc58c45421b719e48d7");
     }
 }

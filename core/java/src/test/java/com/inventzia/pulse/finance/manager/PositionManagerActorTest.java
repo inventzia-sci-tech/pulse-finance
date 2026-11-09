@@ -16,6 +16,8 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
@@ -360,6 +362,104 @@ class PositionManagerActorTest {
                 delivered.add(p);
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Quotes and state points
+    // ------------------------------------------------------------------
+
+    @Test
+    void aQuoteRepublishesEveryPositionInTheInstrumentAsAMarkPoint() {
+        StateCapturing a = new StateCapturing(new PositionManager());
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        a.states.clear();
+
+        a.onEvent(new Topic<>("quotes", Quote.class),
+                  new Quote("CL", 1_200L, "feed", "USD", new BigDecimal("60"),
+                            new BigDecimal("62"), null, null, null));
+
+        assertThat(a.markAcceptedCount()).isOne();
+        assertThat(a.states).hasSize(1);
+        PositionState s = a.states.get(0);
+        assertThat(s.positionPoint()).as("the original's code for a mark-driven point")
+                .isEqualTo("ID_MARK");
+        assertThat(s.stateTime()).as("the quote's own time, not a clock reading").isEqualTo(1_200L);
+        assertThat(s.valuationStatus()).isEqualTo("AVAILABLE");
+        assertThat(s.unrealizedPnl()).isEqualByComparingTo(new BigDecimal("110000"));
+    }
+
+    @Test
+    void aQuoteBooksNothing() {
+        StateCapturing a = new StateCapturing(new PositionManager());
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        long appliedBefore = a.appliedCount();
+
+        a.onEvent(new Topic<>("quotes", Quote.class),
+                  new Quote("CL", 1_200L, "feed", "USD", new BigDecimal("60"),
+                            new BigDecimal("62"), null, null, null));
+
+        assertThat(a.appliedCount()).as("a quote changes valuation, not booked cost")
+                .isEqualTo(appliedBefore);
+        assertThat(a.manager().ledger().size()).as("and is not an event in the ledger").isOne();
+    }
+
+    @Test
+    void aRejectedQuoteIsCountedAndPublishesNothing() {
+        StateCapturing a = new StateCapturing(new PositionManager());   // no instrument
+        a.onEvent(new Topic<>("quotes", Quote.class),
+                  new Quote("CL", 1_200L, "feed", "USD", new BigDecimal("60"),
+                            new BigDecimal("62"), null, null, null));
+
+        assertThat(a.markRejectedCount()).isOne();
+        assertThat(a.markAcceptedCount()).isZero();
+        assertThat(a.states).isEmpty();
+    }
+
+    @Test
+    void aSupersededQuoteIsCountedAndRepublishesNothing() {
+        StateCapturing a = new StateCapturing(new PositionManager());
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("quotes", Quote.class),
+                  new Quote("CL", 2_000L, "feed", "USD", new BigDecimal("60"),
+                            new BigDecimal("62"), null, null, null));
+        a.states.clear();
+
+        a.onEvent(new Topic<>("quotes", Quote.class),
+                  new Quote("CL", 1_000L, "feed", "USD", new BigDecimal("10"),
+                            new BigDecimal("12"), null, null, null));
+
+        assertThat(a.markSupersededCount()).isOne();
+        assertThat(a.states).as("nothing revalued, so nothing announced").isEmpty();
+    }
+
+    @Test
+    void aBookingAlsoProducesAStatePoint() {
+        // Both views are published from one booking: Position is the compact one the original
+        // emitted on every change, PositionState the full one that carries valuation.
+        StateCapturing a = new StateCapturing(new PositionManager());
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
+
+        assertThat(a.states).hasSize(1);
+        assertThat(a.states.get(0).positionPoint()).isEqualTo("ID_TRD");
+        assertThat(a.states.get(0).valuationStatus())
+                .as("booked before any quote arrived")
+                .isEqualTo("NO_QUOTE");
+        assertThat(a.states.get(0).unrealizedPnl()).isNull();
+    }
+
+    /** Captures published states, with no position topic so only states are observed. */
+    private static final class StateCapturing extends PositionManagerActor {
+        final List<PositionState> states = new ArrayList<>();
+
+        StateCapturing(PositionManager m) {
+            super("positions", m, null, new Topic<>("states", PositionState.class));
+        }
+
+        @Override protected void emitState(PositionState s) { states.add(s); }
     }
 
     @Test

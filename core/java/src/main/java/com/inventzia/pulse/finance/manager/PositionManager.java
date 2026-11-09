@@ -17,7 +17,9 @@ import com.inventzia.pulse.finance.position.InstrumentSpec;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.position.Side;
 import com.inventzia.pulse.finance.reference.InstrumentCatalog;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
@@ -76,6 +78,15 @@ public final class PositionManager {
 
     private final InstrumentCatalog catalog;
     private final Map<AccountingIdentity, PositionTracker> trackers = new LinkedHashMap<>();
+
+    /**
+     * The mark in force per instrument, keyed by instrument rather than by position.
+     *
+     * <p>One mark serves every strategy and portfolio holding the instrument, which is why
+     * {@link Quote} routes on the instrument while {@link PositionState} routes on the accounting
+     * identity.
+     */
+    private final Map<String, Mark> marks = new LinkedHashMap<>();
 
     /**
      * The one record of what happened to every received event: held, booked, published.
@@ -150,6 +161,90 @@ public final class PositionManager {
     private boolean hasTrackerFor(String instrumentId) {
         return trackers.keySet().stream()
                 .anyMatch(id -> id.instrumentId().equals(instrumentId));
+    }
+
+    // ------------------------------------------------------------------
+    // Valuation
+    // ------------------------------------------------------------------
+
+    /**
+     * Take a market observation as the mark for its instrument.
+     *
+     * <p><b>Touches no tracker.</b> A quote changes valuation, not booked cost, and that is
+     * structural here rather than a convention: this method reaches no {@code PositionTracker}, it
+     * returns a {@link MarkResult} rather than an {@link IngestionResult}, and nothing can book
+     * except {@code book()}. {@code IngestionResult} would not even be expressible, since an
+     * applied one must carry a {@link PositionUpdate}.
+     *
+     * <p>Rejections are reported and dropped rather than held. The quarantine is keyed by event id
+     * and a quote has none, because nothing deduplicates it; more to the point a quote is
+     * superseded by the next one, so dropping a malformed observation loses something that will be
+     * replaced in moments, where dropping a fill loses a unique fact forever.
+     */
+    public MarkResult accept(Quote q) {
+        Objects.requireNonNull(q, "quote");
+
+        Optional<InstrumentSpec> spec = catalog.specFor(q.instrumentId());
+        if (spec.isEmpty()) {
+            return MarkResult.rejected(
+                    "no description published for instrument '" + q.instrumentId()
+                    + "', so the quote cannot be checked against its settlement currency");
+        }
+        if (!spec.get().currency().equalsIgnoreCase(q.currency())) {
+            return MarkResult.rejected(
+                    "quote is in " + q.currency() + " but instrument '" + q.instrumentId()
+                    + "' settles in " + spec.get().currency()
+                    + ", so this market cannot become its mark");
+        }
+
+        Optional<Mark> candidate = Mark.from(q);
+        if (candidate.isEmpty()) {
+            return MarkResult.rejected(
+                    "a one-sided market yields no mid: bid=" + q.bidPrice() + " ask=" + q.askPrice()
+                    + ". Marking at whichever side is present would change policy with liquidity, "
+                    + "which is worse than reporting no valuation");
+        }
+
+        Mark held = marks.get(q.instrumentId());
+        if (held != null && q.quoteTime() <= held.markTime()) {
+            // Out-of-order quotes are ordinary. An older observation must not displace a newer
+            // mark, for the same reason a stale instrument description must not displace a newer
+            // one: it would silently revalue everything priced since.
+            return MarkResult.superseded(
+                    "a mark at " + held.markTime() + " is already in force, so a quote at "
+                    + q.quoteTime() + " changes nothing");
+        }
+
+        marks.put(q.instrumentId(), candidate.get());
+        return MarkResult.accepted();
+    }
+
+    /** The mark in force for an instrument, or empty if it has none. */
+    public Optional<Mark> markFor(String instrumentId) {
+        return Optional.ofNullable(marks.get(Objects.requireNonNull(instrumentId, "instrumentId")));
+    }
+
+    /**
+     * The published state of one position, valued at the mark in force.
+     *
+     * <p>Empty if nothing has been booked against the identity. A position with no mark still
+     * yields a state: its booked facts are present and its valuation reports {@code NO_QUOTE},
+     * which is the distinction between unavailable and zero that the legacy type could not make.
+     */
+    public Optional<PositionState> positionStateFor(AccountingIdentity identity,
+                                                    String positionPoint, long stateTime) {
+        return trackerFor(identity).map(t -> PositionStates.of(
+                identity, t, marks.get(identity.instrumentId()), positionPoint, stateTime));
+    }
+
+    /** Every identity holding a position in this instrument, so a new mark can revalue them. */
+    public java.util.List<AccountingIdentity> identitiesHolding(String instrumentId) {
+        Objects.requireNonNull(instrumentId, "instrumentId");
+        java.util.List<AccountingIdentity> found = new java.util.ArrayList<>();
+        for (AccountingIdentity id : trackers.keySet()) {
+            if (id.instrumentId().equals(instrumentId)) found.add(id);
+        }
+        return found;
     }
 
     // ------------------------------------------------------------------

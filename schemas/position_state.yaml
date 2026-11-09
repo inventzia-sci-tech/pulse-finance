@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Inventzia-Commercial
+# Copyright (c) 2013-2026 Magrino Bini, Paola Apruzzese, Inventzia Science and Technology Ltd.
+#
+# This file is part of pulse-finance.
+#
+# pulse-finance is dual-licensed:
+#   - Under the GNU Affero General Public License v3.0 or later (see LICENSE-AGPL-3.0).
+#   - Under a commercial license (see LICENSE-COMMERCIAL.txt).
+#     Contact operations@inventzia.com.
+
+$schema: "http://json-schema.org/draft-07/schema#"
+$id: "com.inventzia.pulse.finance.schemas.PositionState"
+title: PositionState
+description: >
+  The full reported state of one position: what is booked, and what it is currently worth.
+
+  Ported from com.algotrading.cep.finance.data.position.PositionState, the original's 361-line
+  snapshot of nine Money fields. The forks that shaped this are recorded in
+  docs/spec-position-state.md; the resolutions are F1-view, F2-B, F3-drop, F4-nullable.
+
+  A PUBLISHED VIEW, NOT A RECOVERY RECORD (F1). The original conflated the two, which is why it
+  lacked everything recovery actually needs: it carries no applied-event ids, no replay boundary and
+  no reporting baseline, so restoring from one silently resets PnL and re-admits every applied fill.
+  The recovery record is a file, not a datum (D4c), and PositionSnapshot is its accounting half.
+  Treating a PositionState as a checkpoint would reintroduce exactly the defects D4 exists to
+  prevent.
+
+  WHAT IS BOOKED IS REQUIRED; WHAT IS VALUED IS NOT. This is the division the type is built around.
+  Cash, position, cost basis, realized PnL, fees and external cash flows are facts the kernel has
+  committed, so they are always present. The mark and everything derived from it are nullable,
+  because a position can legitimately have no valuation: a quote may never have arrived, or the
+  instrument may have been delisted or moved out of the followed universe, which the old system
+  handled with a second "blacklist" state file. A quote changes valuation, not booked cost.
+
+  UNAVAILABLE IS NOT ZERO. The legacy type could not express the difference, because Money had no
+  absent state and the code used NaN as the sentinel, with commented-out NaN debugging left in the
+  source. A nullable decimal says "unknown" without a magic value and without a floating-point
+  type, and valuationStatus says why. A restored manager must not republish a last-known mark as a
+  live one.
+
+  TWO FIELDS ARE CONVERSIONS RATHER THAN RENAMES, which an earlier draft of the spec got wrong.
+  The legacy posVwap is a signed cost NOTIONAL, not a per-unit price: getUnitVwap() divides on read
+  and the field accumulates additively. So it maps to signedNotional unchanged, and positionVwap is
+  a derived per-unit price. Likewise the legacy cumulPnl is realized plus unrealized with fees NOT
+  deducted, so it is gross; cumulativeNetPnl is new, and is the quantity D3's identity governs.
+type: object
+x-version: 1
+
+properties:
+
+  accountingKey:
+    type: string
+    description: >
+      The routing key: the canonical encoding of the accounting identity triple
+      (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost,
+      EventVoid and Position carry. See AccountingIdentity.
+
+      Beacon routes one-to-one per (topic, key), so keying on the instrument alone would allow a
+      single publisher per instrument and two strategies holding CL would contend for one slot with
+      indistinguishable payloads. The original kept them apart by encoding the strategy in the
+      topic name (POS-STATE-PUB_<strategyId>), which is the implicit dependence on naming that D4a
+      removed.
+    x-datum-key: true
+
+  stateTime:
+    type: integer
+    format: int64
+    description: >
+      The time this state describes, in epoch milliseconds: the business time of the event that
+      produced it, never a clock reading. The original called this datumTime and derived its date
+      and timeUtc fields from it, which are dropped here for that reason.
+    x-datum-time: true
+
+  strategyId:
+    type: string
+    description: >
+      The strategy whose position this is. One component of the accounting identity (D4a), carried
+      as its own field so a consumer can filter and group without parsing the key.
+
+  portfolioId:
+    type: string
+    description: >
+      The portfolio whose position this is. One component of the accounting identity (D4a).
+
+  instrumentId:
+    type: string
+    description: >
+      The instrument. One component of the accounting identity, and no longer the routing key.
+
+  currency:
+    type: string
+    description: >
+      The currency every monetary field here is denominated in, as a three-letter ISO 4217 code.
+      From the original's java.util.Currency, which does not survive a cross-language wire format.
+      It is the instrument's settlement currency, which the kernel enforces on every input.
+
+  positionPoint:
+    type: string
+    description: >
+      Why this state point exists, as a string code: ID_TRD for a fill, CASHFLOW for a charge,
+      ID_MARK for a new mark, and the rest of the original PositionPoint vocabulary.
+
+      From the original's posStatePoint. A string code rather than an enum because pulse-data's
+      generators have no enum support yet; validated at application level until they do.
+
+  signedPosition:
+    type: integer
+    format: int64
+    description: >
+      Signed position size: positive long, negative short, zero flat. From the original's sgndPos.
+
+      An int64, which forecloses fractional quantities. D1 decided this for v1 and the kernel
+      refuses any trade that would overflow it before committing, so this field cannot be reached
+      in a state it could not express.
+
+  signedNotional:
+    type: number
+    format: decimal
+    description: >
+      The signed cost basis: quantity x price accumulated, carrying no contract multiplier.
+
+      The legacy posVwap UNCHANGED IN VALUE, under an honest name. It is the accounting source of
+      truth, and it is carried alongside the divided positionVwap so a consumer needing exact
+      accounting has it without re-multiplying a rounded price.
+
+  positionVwap:
+    type: number
+    format: decimal
+    description: >
+      The volume-weighted average price per unit at which the position was acquired, or 0 when flat.
+
+      DERIVED, not carried: signedNotional divided by signedPosition at scale 12, which is the only
+      division the kernel performs for reporting and which no accounting figure is computed from.
+      Zero when flat, because no average price exists; a consumer tells "flat" from "acquired at
+      zero" by reading signedPosition, as on Position.
+
+  cash:
+    type: number
+    format: decimal
+    description: >
+      Cash held, from the original unchanged. A booked fact, so always present.
+
+  cumulativeRealizedPnl:
+    type: number
+    format: decimal
+    description: >
+      Realized trading PnL, gross of fees, since the reporting baseline. The original's
+      cumulRealzdPnl, renamed only.
+
+  cumulativeFees:
+    type: number
+    format: decimal
+    description: >
+      Fees and charges accumulated, from the original's cumulFee. Renamed only. The fees term of
+      D3's five-term reconciliation identity.
+
+  cumulativeExternalCashFlow:
+    type: number
+    format: decimal
+    description: >
+      Cash paid in or taken out that is not trading profit, from the original's cumulCashPaidRcvd.
+      Renamed to match D3's vocabulary.
+
+  valuationStatus:
+    type: string
+    description: >
+      Whether this position can currently be valued, and if not why: AVAILABLE, NO_QUOTE or
+      UNMARKABLE.
+
+      AVAILABLE means markPrice and the figures derived from it are present. NO_QUOTE means no
+      quote has been observed for the instrument yet. UNMARKABLE means the instrument cannot be
+      marked at all, the delisted or renamed case the old system kept in a separate blacklist file;
+      it is defined here but not yet produced, because no input declares an instrument untracked.
+
+      Required, and the reason the mark-dependent fields can be nullable without ambiguity: a
+      consumer never has to guess whether a null means zero, missing data or an unmarkable
+      instrument.
+
+  markPrice:
+    type: number
+    format: decimal
+    description: >
+      The price the position is currently valued at: the mid, (bidPrice + askPrice) / 2, computed
+      exactly.
+
+      Null unless valuationStatus is AVAILABLE. From the original's posStateMarkPrice, which was a
+      Money and so could not be absent.
+
+  markTime:
+    type: integer
+    format: int64
+    description: >
+      When the market that produced markPrice was observed, from the quote's own quoteTime.
+
+      Null unless valuationStatus is AVAILABLE. Carried because there is deliberately no staleness
+      policy yet: a freshness horizon needs a clock and the manager is clockless, so this is the
+      only means a consumer has of judging whether a mark is fresh enough for its purpose.
+
+  bidPrice:
+    type: number
+    format: decimal
+    description: >
+      The bid behind the mark, when there was one. Null when unquoted or one-sided.
+
+      These are the two Money fields the original carried WITHOUT its own (S) marker, the author's
+      note that they are instantaneous observations rather than recoverable state (F4). Carried so
+      a consumer wanting conservative or side-dependent marking can compute it without a second
+      subscription.
+
+  askPrice:
+    type: number
+    format: decimal
+    description: >
+      The ask behind the mark, when there was one. Null when unquoted or one-sided.
+
+  unrealizedPnl:
+    type: number
+    format: decimal
+    description: >
+      Mark-to-market profit on the open position: (signedPosition x markPrice - signedNotional) x
+      multiplier, computed exactly from the notional rather than from the rounded VWAP.
+
+      Null unless valuationStatus is AVAILABLE, because it is the figure the mark produces.
+
+  cumulativeGrossPnl:
+    type: number
+    format: decimal
+    description: >
+      Realized plus unrealized, with fees NOT deducted.
+
+      The legacy cumulPnl unchanged in value. Named Gross because that is what the legacy
+      arithmetic computes: an earlier draft of the spec called it cumulativeNetPnl, which was
+      wrong. Null unless valuationStatus is AVAILABLE, since unrealized is a term of it.
+
+  cumulativeNetPnl:
+    type: number
+    format: decimal
+    description: >
+      cumulativeGrossPnl minus cumulativeFees: the figure D3's reconciliation identity actually
+      governs, and which the original never computed.
+
+      New. Null unless valuationStatus is AVAILABLE, for the same reason as gross.
+
+required:
+  - accountingKey
+  - stateTime
+  - strategyId
+  - portfolioId
+  - instrumentId
+  - currency
+  - positionPoint
+  - signedPosition
+  - signedNotional
+  - positionVwap
+  - cash
+  - cumulativeRealizedPnl
+  - cumulativeFees
+  - cumulativeExternalCashFlow
+  - valuationStatus
+
+additionalProperties: false
