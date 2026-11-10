@@ -78,6 +78,7 @@ owns the generators. Every `TYPE_ID` is under `com.inventzia.pulse.finance.`, en
 | `common.EventVoid` | invalidates any booked event, whatever its type: a busted fill, a reversed charge, a withdrawn corporate action. A correction is a void plus a replacement event, so there is no separate correction type |
 | `reference.Instrument` | what one instrument is: multiplier, currency, quantity scale, classification. Reference data, not an event, so it carries none of the trade-message common block |
 | `marketdata.Quote` | a two-sided market observation. Keyed on the instrument, because one mark serves every strategy holding it. No event id: nothing books it |
+| `orderflow.CorpAction` | one generic action with a share ratio, a share addend and a cash addend, after the old `A_CorpAction`'s neutral-element design. The ratio is two integers, never a pre-divided multiplier, so the division cancels. A stable `corporateActionId` groups revisions; a per-message `eventId` is what deduplicates |
 | `PositionState` | the full reported state: booked facts always present, mark and everything derived from it nullable with `valuationStatus` saying why. Unavailable is distinguishable from zero, which the legacy `Money` type could not express |
 | `FinanceDatumTypeProvider` | the SPI provider, discovered automatically via `META-INF/services` |
 

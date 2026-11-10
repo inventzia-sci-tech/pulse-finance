@@ -20,6 +20,7 @@ import com.inventzia.pulse.finance.schemas.Position;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
+import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
@@ -115,6 +116,8 @@ public class PositionManagerActor extends AbstractActor {
             record(publishIfApplied(e.eventId(), manager.accept(e)), topic, payload);
         } else if (payload instanceof Cost c) {
             record(publishIfApplied(c.eventId(), manager.accept(c)), topic, payload);
+        } else if (payload instanceof CorpAction a) {
+            record(publishIfApplied(a.eventId(), manager.accept(a)), topic, payload);
         } else if (payload instanceof EventVoid v) {
             record(manager.accept(v), topic, payload);
         } else if (payload instanceof Quote q) {

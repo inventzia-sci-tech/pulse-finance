@@ -464,6 +464,77 @@ public final class PositionTracker {
     }
 
     /**
+     * Scale the position by a whole-unit ratio, preserving the cost basis: a split (D3).
+     *
+     * <p>{@code aftUnit} shares replace every {@code preUnit} held, so a two-for-one split is
+     * {@code applySplit(1, 2, id)} and a one-for-three reverse split is {@code applySplit(3, 1, id)}.
+     *
+     * <p><b>The ratio arrives as two integers and is never pre-divided.</b> A three-for-one as a
+     * single decimal multiplier is 3, which is exact, but its price counterpart is one third and a
+     * reverse split takes the quantity to a third, neither of which terminates. Carrying the ratio
+     * and applying it as a multiply followed by a divide keeps the division cancelling, which is
+     * this class's first standing rule. The legacy implementation did the opposite: it built a
+     * {@code BigDecimal} from a {@code double} and truncated the position with a {@code (long)}
+     * cast under its own {@code // TODO}.
+     *
+     * <p><b>Why no accounting term moves.</b> The notional is untouched, so the cost basis is
+     * preserved and the reported VWAP changes by exactly the inverse ratio without any figure
+     * being rounded. That is a direct consequence of the D2 decision to hold signed notional
+     * rather than VWAP: had the per-unit price been stored, every split would have needed a
+     * rounding policy. The reconciliation identity is untouched for a sharper reason, visible in
+     * the residual's own derivation: both sides carry {@code signedPosition x mark x multiplier}
+     * and it is evaluated at a mark of zero, where position does not appear at all. A split is
+     * therefore invisible to the check, which is correct rather than a gap, because nothing was
+     * earned or spent.
+     *
+     * <p><b>Whole units only, and a remainder is refused rather than truncated.</b> A
+     * three-for-two split of five units would yield seven and a half, which D1 forbids: the
+     * position would not fit {@code Position.signedPosition}, an int64. Real venues settle that
+     * remainder in cash, which is a cash-in-lieu policy this kernel has no input for, so the
+     * event is refused and named rather than silently rounded. Truncating it would quietly destroy
+     * value, which is exactly what the legacy {@code (long)} cast did.
+     *
+     * @param preUnit  units held before, strictly positive
+     * @param aftUnit  units held after, strictly positive
+     * @return {@code true} if applied, {@code false} if {@code eventId} was already seen
+     * @throws IllegalArgumentException if either side of the ratio is not positive, or if the
+     *         resulting position would not be a whole number
+     */
+    public boolean applySplit(long preUnit, long aftUnit, String eventId) {
+        requireEventId(eventId, "split");
+        if (preUnit <= 0 || aftUnit <= 0) {
+            throw new IllegalArgumentException(
+                    "a split ratio must be strictly positive on both sides: " + aftUnit + " for "
+                    + preUnit);
+        }
+        if (appliedEventIds.contains(eventId)) {
+            return false;
+        }
+
+        // Multiply then divide, so the division cancels and no precision is invented.
+        BigDecimal scaled = signedPosition.multiply(BigDecimal.valueOf(aftUnit));
+        BigDecimal[] quotientAndRemainder =
+                scaled.divideAndRemainder(BigDecimal.valueOf(preUnit));
+        if (quotientAndRemainder[1].signum() != 0) {
+            throw new IllegalArgumentException(
+                    "a split of " + aftUnit + " for " + preUnit + " leaves a fractional position: "
+                    + signedPosition.toPlainString() + " becomes "
+                    + scaled.toPlainString() + "/" + preUnit + ". Whole units only, because "
+                    + "Position.signedPosition is an int64 (D1); the remainder a venue would "
+                    + "settle in cash needs a cash-in-lieu input this kernel does not have. "
+                    + "Refused rather than truncated: truncating destroys value silently.");
+        }
+        BigDecimal nextPosition = quotientAndRemainder[0];
+        requirePublishable(nextPosition, "post-split position");
+
+        // ---- commit ----
+        signedPosition = nextPosition;        // the notional is deliberately untouched
+        appliedEventIds.add(eventId);
+        assertReconciled("applySplit");
+        return true;
+    }
+
+    /**
      * A standalone fee in the instrument's own currency.
      *
      * @return {@code true} if applied, {@code false} if {@code eventId} was already seen. Reported

@@ -21,6 +21,7 @@ import com.inventzia.pulse.finance.reference.InstrumentCatalog;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
+import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
@@ -541,6 +542,91 @@ public final class PositionManager {
     }
 
     /**
+     * Apply a corporate action.
+     *
+     * <p><b>Narrowly scoped on purpose: an exact whole-unit split, and nothing else yet.</b> Each
+     * refusal below names what it is waiting for, so the boundary of what is implemented is
+     * visible in the quarantine rather than only in a document.
+     *
+     * <p>A split is the one case whose booking is unambiguous. It scales the quantity and preserves
+     * the cost basis, so no figure is rounded and the reconciliation identity does not move, which
+     * is a consequence of D2's decision to hold signed notional rather than a per-unit VWAP.
+     */
+    public IngestionResult accept(CorpAction a) {
+        Objects.requireNonNull(a, "corpAction");
+        EventHeader h = new EventHeader(a.eventId(), CorpAction.TYPE_ID, a.sourceId(),
+                                        a.eventTime(), a.accountingKey(), a.strategyId(),
+                                        a.portfolioId(), a.instrumentId());
+
+        Optional<IngestionResult> settled = preCheck(h, a);
+        if (settled.isPresent()) return settled.get();
+
+        if (a.supersedesEventId() != null) {
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "this revises event '" + a.supersedesEventId() + "', and undoing an applied "
+                    + "action needs replay with exclusion. Applying the revision without "
+                    + "excluding what it replaces would apply both. Held until corrective "
+                    + "processing exists (D4b): the journal supports replay, but nothing yet "
+                    + "marks an event void and rebuilds from the checkpoint without it.");
+        }
+        if (a.cashAddend().signum() != 0) {
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "a cash effect of " + a.cashAddend().toPlainString() + " needs a booking "
+                    + "policy that is not settled. A cash dividend is income, and the five-term "
+                    + "identity has terms for trading profit, fees, external cash flow and basis "
+                    + "adjustment but none for income: booking it as an external cash flow keeps "
+                    + "the identity whole while excluding it from performance, which understates "
+                    + "total return, and booking it as realised PnL includes it while calling it "
+                    + "trading profit, which it is not. Held rather than guessed. Explanation "
+                    + "given: " + a.explanation());
+        }
+        if (a.shareAddend() != 0) {
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "a share addend of " + a.shareAddend() + " adds quantity at no cost, which is "
+                    + "a pure quantity transform like a split but needs its own kernel entry "
+                    + "point: it cannot be expressed as a ratio, since adding 5 units to 7 is not "
+                    + "a whole-unit ratio of anything. Not yet implemented. Explanation given: "
+                    + a.explanation());
+        }
+        if (a.sharePreUnit() == a.shareAftUnit()) {
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "every corrective factor is neutral, so this action has no effect on the "
+                    + "position: ratio " + a.shareAftUnit() + " for " + a.sharePreUnit()
+                    + ", no share addend, no cash. Held rather than booked as a no-op, because an "
+                    + "action that does nothing is more likely a mapping error in the adapter "
+                    + "than a real event. Explanation given: " + a.explanation());
+        }
+
+        Optional<InstrumentSpec> spec = catalog.specFor(a.instrumentId());
+        if (spec.isEmpty()) {
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "no description published for instrument '" + a.instrumentId() + "'");
+        }
+
+        AccountingIdentity identity = identityOf(a.strategyId(), a.portfolioId(),
+                                                 a.instrumentId());
+        if (trackers.get(identity) == null) {
+            // A split of a position we do not hold has no arithmetic effect, but it must not be
+            // discarded: a fill executed before the ex-date can still arrive, and whether it is
+            // quoted in pre- or post-split terms is the open interpretation question. Booking the
+            // split now and the fill later would apply the ratio to one and not the other.
+            return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                    "no position is held in '" + a.instrumentId() + "', so the split has no effect "
+                    + "yet. Held rather than ignored: a fill executed before the ex-date can still "
+                    + "arrive, and whether a late fill is quoted in pre- or post-split terms is an "
+                    + "open interpretation question. Discarding the action would apply the ratio "
+                    + "to neither.");
+        }
+
+        Optional<IngestionResult> drift = checkSpecAgreement(h, a, identity, spec.get());
+        if (drift.isPresent()) return drift.get();
+
+        PositionTracker tracker = trackerFor(identity, spec.get());
+        return book(h, a, identity, PositionUpdate.CORPORATE_ACTION,
+                    () -> tracker.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId()));
+    }
+
+    /**
      * Always quarantines, by design.
      *
      * <p>Not a limitation to be fixed here. Undoing a booked event requires marking it excluded,
@@ -667,6 +753,7 @@ public final class PositionManager {
         if (payload instanceof Execution e) return accept(e);
         if (payload instanceof Cost c) return accept(c);
         if (payload instanceof EventVoid v) return accept(v);
+        if (payload instanceof CorpAction a) return accept(a);
         if (payload instanceof Instrument i) {
             accept(i);
             return IngestionResult.quarantined("reference data, not a booking");

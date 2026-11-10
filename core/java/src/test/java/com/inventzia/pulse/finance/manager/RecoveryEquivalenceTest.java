@@ -268,6 +268,39 @@ class RecoveryEquivalenceTest {
                 .as("instrument provenance, not just the projected spec").contains(1_000L);
     }
 
+    @Test
+    void aSplitSurvivesARestartAndIsNotAppliedTwice(@TempDir Path dir) {
+        // A corporate action is a mutation like any other, so it is journalled, checkpointed and
+        // deduplicated the same way. Applying a split twice would double the position silently.
+        EventJournal j = new EventJournal(dir.resolve("split.jsonl"));
+        PositionManager m = new PositionManager();
+        m.attachJournal(j);
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
+                CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
+                "2-for-1 split", 1L, 2L, 0L, BigDecimal.ZERO));
+        assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .isEqualByComparingTo(new BigDecimal("20"));
+
+        // A boundary deliberately before the split, as a crash between appending and
+        // checkpointing would leave it: replay re-offers the action.
+        ManagerCheckpoint c = m.checkpoint();
+        Path file = dir.resolve("manager.json");
+        new ManagerCheckpoint(c.version(), c.journalId(), 0L, c.accounting(), c.ledger(),
+                              c.incidents(), c.instruments(), c.marks(), c.pending())
+                .writeTo(file);
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("split.jsonl")));
+
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .as("20, not 40: the split was recognised, not re-applied")
+                .isEqualByComparingTo(new BigDecimal("20"));
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
+                .isEqualTo(m.trackerFor(CL_ALPHA).orElseThrow().snapshot());
+    }
+
     // ------------------------------------------------------------------
     // The journal's own guarantees
     // ------------------------------------------------------------------

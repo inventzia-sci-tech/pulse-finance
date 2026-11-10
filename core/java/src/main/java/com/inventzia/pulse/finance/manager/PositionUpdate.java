@@ -40,6 +40,9 @@ public record PositionUpdate(AccountingIdentity identity, long eventTime, String
     /** A charge moved cash without moving the position. */
     public static final String CASH_FLOW = "CASHFLOW";
 
+    /** A corporate action moved the position without any trade. The original's code for one. */
+    public static final String CORPORATE_ACTION = "CACT";
+
     public PositionUpdate {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(positionPoint, "positionPoint");

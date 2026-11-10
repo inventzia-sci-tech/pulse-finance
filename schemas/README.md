@@ -17,6 +17,7 @@ commit the generated output. See `../initialtransitioning.md`,
 | `reference/instrument.yaml` | `com.inventzia.pulse.finance.schemas.reference.Instrument` | v1, ported from the original `Instrument`, plus the multiplier it lacked. Reference data: carries none of the trade-message common block |
 | `marketdata/quote.yaml` | `com.inventzia.pulse.finance.schemas.marketdata.Quote` | v1, flattened from the original `TwoSideQuoteDatum`. No event id: a quote is never booked |
 | `position_state.yaml` | `com.inventzia.pulse.finance.schemas.PositionState` | v1, ported from the original 361-line `PositionState` under F1-view, F2-B, F3-drop, F4-nullable. Booked facts required, valuation nullable |
+| `orderflow/corp_action.yaml` | `com.inventzia.pulse.finance.schemas.orderflow.CorpAction` | v1, one generic action with three corrective factors. Two identities: a stable `corporateActionId` and a per-message `eventId` |
 
 Departures from the original are recorded on the fields themselves, not here, so they travel
 with the contract: `positionVwap` is an exact decimal rather than a `double` (the measured
