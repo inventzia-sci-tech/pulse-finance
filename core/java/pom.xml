@@ -101,13 +101,22 @@
             <version>2.18.2</version>
         </dependency>
 
-        <!-- Reads the shared accounting fixtures (tests/fixtures/*.json). Test scope only:
-             the kernel itself has no JSON dependency. -->
+        <!-- Reads the shared accounting fixtures, and serialises the manager's checkpoint.
+
+             Was test-scope, with the note "the kernel itself has no JSON dependency". That claim
+             is still true and is still enforced, but by KernelPurityTest rather than by Maven:
+             the `position` package may import nothing but java.*, so the arithmetic stays provable
+             against fixtures with no JSON, no engine and no clock. The checkpoint lives in
+             `manager`, which is a different package with different obligations.
+
+             Compile scope rather than a new dependency: pulse-data already declares this at
+             compile scope for DatumCodec, so it is on every consumer's classpath already. The
+             test-scope declaration here was narrowing a dependency that existed anyway, which
+             made the compile classpath disagree with the runtime one. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>2.18.2</version>
-            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

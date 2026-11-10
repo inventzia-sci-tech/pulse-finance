@@ -14,6 +14,7 @@ package com.inventzia.pulse.finance.manager;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.InstrumentSpec;
+import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.position.Side;
 import com.inventzia.pulse.finance.reference.InstrumentCatalog;
@@ -32,6 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -88,6 +90,12 @@ public final class PositionManager {
      */
     private final Map<String, Mark> marks = new LinkedHashMap<>();
 
+    /** Instrument descriptions as published, kept for provenance in the checkpoint. */
+    private final Map<String, Instrument> instrumentsInForce = new LinkedHashMap<>();
+
+    /** Null until a journal is attached: a manager with none books but cannot be recovered. */
+    private EventJournal journal;
+
     /**
      * The one record of what happened to every received event: held, booked, published.
      *
@@ -111,6 +119,21 @@ public final class PositionManager {
     /** For a manager sharing reference data with others, or starting from a populated catalog. */
     public PositionManager(InstrumentCatalog catalog) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
+    }
+
+    /**
+     * Attach a journal, so this manager's offers are recorded and it can be recovered.
+     *
+     * <p>Optional on purpose. Without one the manager books correctly and cannot be restored, which
+     * is the right arrangement for tests and for a run nobody intends to resume; a silent
+     * half-journalled state would be worse than none.
+     */
+    public void attachJournal(EventJournal journal) {
+        this.journal = Objects.requireNonNull(journal, "journal");
+    }
+
+    public Optional<EventJournal> journal() {
+        return Optional.ofNullable(journal);
     }
 
     // ------------------------------------------------------------------
@@ -154,13 +177,157 @@ public final class PositionManager {
                     + "explicit migration that rebuilds affected trackers, which does not exist "
                     + "yet. Descriptive changes are accepted, since they leave the spec equal.");
         }
-        return catalog.accept(instrument);
+        boolean effective = catalog.accept(instrument);
+        if (effective) {
+            instrumentsInForce.put(instrument.instrumentId(), instrument);
+            if (journal != null) {
+                journal.append(instrument);     // reference data is replayed like any other input
+            }
+        }
+        return effective;
     }
 
     /** Whether any tracker holds accounting for this instrument, under any strategy. */
     private boolean hasTrackerFor(String instrumentId) {
         return trackers.keySet().stream()
                 .anyMatch(id -> id.instrumentId().equals(instrumentId));
+    }
+
+    // ------------------------------------------------------------------
+    // Recovery
+    // ------------------------------------------------------------------
+
+    /**
+     * Capture everything needed to resume, coherently with the journal.
+     *
+     * <p>The order is the contract. The journal is synced <b>first</b>, so every record this
+     * checkpoint will reference is already on disk; then state and position are read as one
+     * observation, which is possible because a manager is single-threaded and nothing can be
+     * appended in between. A checkpoint naming a position beyond the durable one could, after a
+     * crash, restore a state that refers forward to events the journal no longer contains.
+     *
+     * @param pendingPublications position points booked but not announced, which the publisher
+     *                            holds rather than the manager. Passed in so the checkpoint is
+     *                            complete without the manager learning about buses
+     * @throws IllegalStateException if no journal is attached, since a checkpoint whose boundary
+     *         names no journal cannot be replayed from
+     */
+    public ManagerCheckpoint checkpoint(List<Map.Entry<String, Datum>> pendingPublications) {
+        if (journal == null) {
+            throw new IllegalStateException(
+                    "cannot checkpoint without a journal: the boundary would name no journal to "
+                    + "replay from, so the file would restore a state with no way to catch up");
+        }
+        journal.sync();
+        long boundary = journal.durablePosition();
+
+        Map<String, PositionSnapshot> accounting = new LinkedHashMap<>();
+        for (Map.Entry<AccountingIdentity, PositionTracker> e : trackers.entrySet()) {
+            accounting.put(e.getKey().key(), e.getValue().snapshot());
+        }
+
+        List<ManagerCheckpoint.LedgerRecord> ledgerRecords = new java.util.ArrayList<>();
+        for (EventLedger.Entry e : ledger.entries()) {
+            ledgerRecords.add(new ManagerCheckpoint.LedgerRecord(
+                    e.eventId(), e.typeId(), e.sourceId(), e.eventTime(), e.state(), e.detail(),
+                    ManagerCheckpoint.encode(e.payload())));
+        }
+
+        List<ManagerCheckpoint.IncidentRecord> incidentRecords = new java.util.ArrayList<>();
+        for (Quarantine.Entry e : quarantine.incidents()) {
+            incidentRecords.add(new ManagerCheckpoint.IncidentRecord(
+                    e.receiptId(), e.claimedEventId(), e.typeId(), e.sourceId(), e.eventTime(),
+                    e.reason(), ManagerCheckpoint.encode(e.payload())));
+        }
+
+        List<String> instrumentRecords = new java.util.ArrayList<>();
+        for (Instrument i : instrumentsInForce.values()) {
+            instrumentRecords.add(ManagerCheckpoint.encode(i));
+        }
+
+        List<ManagerCheckpoint.PendingPublication> pendingRecords = new java.util.ArrayList<>();
+        for (Map.Entry<String, Datum> e : pendingPublications) {
+            pendingRecords.add(new ManagerCheckpoint.PendingPublication(
+                    e.getKey(), ManagerCheckpoint.encode(e.getValue())));
+        }
+
+        return new ManagerCheckpoint(ManagerCheckpoint.CURRENT_VERSION, journal.journalId(),
+                                     boundary, accounting, ledgerRecords, incidentRecords,
+                                     instrumentRecords, new LinkedHashMap<>(marks),
+                                     pendingRecords);
+    }
+
+    /** The commonest case: a manager whose publisher has nothing outstanding. */
+    public ManagerCheckpoint checkpoint() {
+        return checkpoint(List.of());
+    }
+
+    /**
+     * Rebuild a manager from a checkpoint and replay the journal past its boundary.
+     *
+     * <p>Replay is re-offering, not a second application path. Every record after the boundary goes
+     * back through the ordinary {@code accept} overloads, so the decisions are reached by the same
+     * code that reached them the first time rather than by a recovery-only branch that could
+     * disagree with it. The kernel's applied-event ids, restored with each tracker, are what make
+     * re-offering an already-applied event a duplicate rather than a double count.
+     *
+     * <p>Releases are reproduced by retrying to convergence at the end. A held event becomes
+     * bookable when its instrument arrives, and in a live run the publisher triggers that; here the
+     * loop does, which reaches the same fixed point because the journal order is fixed.
+     */
+    public static PositionManager restore(ManagerCheckpoint checkpoint, EventJournal journal) {
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        Objects.requireNonNull(journal, "journal");
+
+        PositionManager m = new PositionManager();
+        m.attachJournal(journal);
+
+        // Reference data first: nothing else can be interpreted without it.
+        for (Datum d : ManagerCheckpoint.decodeAll(checkpoint.instruments())) {
+            Instrument i = (Instrument) d;
+            m.catalog.accept(i);
+            m.instrumentsInForce.put(i.instrumentId(), i);
+        }
+        for (Map.Entry<String, Mark> e : checkpoint.marks().entrySet()) {
+            m.marks.put(e.getKey(), e.getValue());
+        }
+        for (Map.Entry<String, PositionSnapshot> e : checkpoint.accounting().entrySet()) {
+            m.trackers.put(AccountingIdentity.parse(e.getKey()),
+                           PositionTracker.restore(e.getValue()));
+        }
+        for (ManagerCheckpoint.LedgerRecord r : checkpoint.ledger()) {
+            Datum payload = ManagerCheckpoint.decode(r.payload());
+            switch (r.state()) {
+                case HELD -> m.ledger.hold(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(),
+                                           r.detail(), payload);
+                case BOOKED -> m.ledger.book(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(),
+                                             payload);
+                case PUBLISHED -> {
+                    m.ledger.book(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(), payload);
+                    m.ledger.markPublished(r.eventId());
+                }
+            }
+        }
+        for (ManagerCheckpoint.IncidentRecord r : checkpoint.incidents()) {
+            m.quarantine.recordIncident(r.claimedEventId(), r.typeId(), r.sourceId(),
+                                        r.eventTime(), r.reason(),
+                                        ManagerCheckpoint.decode(r.payload()));
+        }
+
+        // Replay strictly after the boundary, through the ordinary entry points.
+        EventJournal attached = m.journal;
+        m.journal = null;        // replayed records are already in the journal at their positions
+        try {
+            for (Datum d : journal.readFrom(checkpoint.journalPosition(), checkpoint.journalId())) {
+                m.reoffer(d);
+            }
+            while (m.retryAll() > 0) {
+                // converge: a release can unblock another
+            }
+        } finally {
+            m.journal = attached;
+        }
+        return m;
     }
 
     // ------------------------------------------------------------------
@@ -216,6 +383,14 @@ public final class PositionManager {
         }
 
         marks.put(q.instrumentId(), candidate.get());
+        if (journal != null) {
+            // Journalled because it changed state. A quote has no event id and so never reaches
+            // preCheck, which is how an earlier version lost every mark taken after a checkpoint:
+            // the restored manager reported every position unvalued until the next quote arrived.
+            // Only an accepted quote is recorded; a rejected or superseded one changed nothing, so
+            // replaying it would add nothing to reproduce.
+            journal.append(q);
+        }
         return MarkResult.accepted();
     }
 
@@ -492,9 +667,17 @@ public final class PositionManager {
         if (payload instanceof Execution e) return accept(e);
         if (payload instanceof Cost c) return accept(c);
         if (payload instanceof EventVoid v) return accept(v);
+        if (payload instanceof Instrument i) {
+            accept(i);
+            return IngestionResult.quarantined("reference data, not a booking");
+        }
+        if (payload instanceof Quote q) {
+            accept(q);
+            return IngestionResult.quarantined("a quote changes valuation, not booked cost");
+        }
         throw new IllegalStateException(
-                "a held payload of type " + payload.getClass().getName() + " has no retry path; "
-                + "every type this manager can quarantine must be one it can also re-offer");
+                "a payload of type " + payload.getClass().getName() + " has no re-offer path; "
+                + "every type this manager journals must be one it can replay");
     }
 
     // ------------------------------------------------------------------
@@ -538,6 +721,15 @@ public final class PositionManager {
             String receipt = quarantine.recordIncident(h.eventId(), h.typeId(), h.sourceId(),
                                                        h.eventTime(), reason, payload);
             return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
+        }
+
+        // Write-ahead: recorded when offered, before the decision. Replay re-offers each record
+        // and the manager reaches the same decision again, because the decision is a function of
+        // the state and the record. Appended once, on first offer: a quarantine release re-offers
+        // an event whose position is already fixed.
+        if (journal != null && ledger.entry(h.eventId()).isEmpty()
+                && !quarantine.hasIncidentFor(h.eventId())) {
+            journal.append(payload);
         }
 
         Datum prior = ledger.payloadOf(h.eventId()).orElse(null);
