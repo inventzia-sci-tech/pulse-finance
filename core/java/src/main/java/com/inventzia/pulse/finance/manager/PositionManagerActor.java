@@ -143,20 +143,20 @@ public class PositionManagerActor extends AbstractActor {
             // Reference data, not an event: it publishes no position and, unlike the event paths,
             // a malformed description throws rather than being quarantined. See
             // PositionManager.accept(Instrument) for why the asymmetry is deliberate.
-            boolean effective = manager.accept(i);
+            // The manager releases what was waiting, because the release must happen at the same
+            // point in the sequence live and replayed. This actor only announces the results: it
+            // used to decide the moment, and a restore then released after the whole journal had
+            // replayed, which gave +50 realised PnL live against -50 restored.
+            ReferenceOutcome outcome = manager.accept(i);
             log.largeInfo(() -> name() + ": instrument " + i.instrumentId()
-                    + (effective ? " is now effective" : " ignored, a newer description holds"));
-            if (effective) {
-                // Reference data arriving is the commonest reason a held event becomes bookable,
-                // and the only moment at which this actor can still publish: an operator calling
-                // retryAll() after the run has ended would book without reaching the bus, because
-                // the engine is gone. So a description taking effect releases what was waiting on
-                // it, which is also what a feed delivering a fill before its instrument needs.
-                int released = retryAll();
-                if (released > 0) {
-                    log.largeInfo(() -> name() + ": released " + released
-                            + " held event(s) after " + i.instrumentId() + " took effect");
-                }
+                    + (outcome.effective() ? " is now effective"
+                                           : " ignored, a newer description holds"));
+            for (IngestionResult released : outcome.released()) {
+                announce(released);
+            }
+            if (outcome.appliedCount() > 0) {
+                log.largeInfo(() -> name() + ": released " + outcome.appliedCount()
+                        + " held event(s) after " + i.instrumentId() + " took effect");
             }
         } else {
             unhandled++;
@@ -205,6 +205,25 @@ public class PositionManagerActor extends AbstractActor {
      * booked, and its own constructor enforces that pairing, so there is no path on which a
      * booking silently fails to publish.
      */
+    /**
+     * Announce a result the manager produced without this actor having offered the event.
+     *
+     * <p>A release is the case: the manager applies it while handling an instrument, so the event
+     * id is on the result's own update rather than in hand here.
+     */
+    private void announce(IngestionResult released) {
+        if (released.update() == null) {
+            return;
+        }
+        PositionUpdate u = released.update();
+        boolean reached = publishPosition(u.identity(), u.eventTime(), u.positionPoint(),
+                                          u.eventId());
+        publishState(u.identity(), u.positionPoint(), u.eventTime());
+        if (reached) {
+            manager.markPublished(u.eventId());
+        }
+    }
+
     private IngestionResult publishIfApplied(String eventId, IngestionResult r) {
         if (r.update() != null) {
             boolean reached = publishPosition(r.update().identity(), r.update().eventTime(),
@@ -353,6 +372,54 @@ public class PositionManagerActor extends AbstractActor {
      */
     public List<Position> unpublished() {
         return unpublished.stream().map(Pending::position).toList();
+    }
+
+    /**
+     * What this actor is holding, paired with the events that produced it, for a checkpoint.
+     *
+     * <p>Handed to {@code PositionManager.checkpoint(...)} so the file is complete without the
+     * manager learning about buses.
+     */
+    public List<java.util.Map.Entry<String, com.inventzia.pulse.data.datum.Datum>> pendingForCheckpoint() {
+        List<java.util.Map.Entry<String, com.inventzia.pulse.data.datum.Datum>> out =
+                new ArrayList<>();
+        for (Pending p : unpublished) {
+            out.add(java.util.Map.entry(p.eventId(), p.position()));
+        }
+        return out;
+    }
+
+    /**
+     * Adopt what a restored manager is carrying, so a restart does not lose it.
+     *
+     * <p>Two things, and they are different. The manager's recovered pending publications are the
+     * <em>original</em> updates a previous run built and failed to send, which are republished
+     * exactly as they were. Its unannounced updates are bookings that replay performed and no
+     * publisher ever saw, which have to be built now: without them a restored run would be
+     * silently ahead of its subscribers, since those events are applied and a redelivery is a
+     * duplicate that republishes nothing.
+     *
+     * <p>Call this once after {@code PositionManager.restore}, before the engine starts
+     * dispatching. Returns how many position points it published.
+     */
+    public int adoptRecoveredPublications() {
+        int published = 0;
+        for (var entry : manager.recoveredPendingPublications()) {
+            if (entry.getValue() instanceof Position p && attempt(entry.getKey(), p)) {
+                manager.markPublished(entry.getKey());
+                published++;
+            }
+        }
+        for (PositionUpdate u : manager.unannouncedUpdates()) {
+            boolean reached = publishPosition(u.identity(), u.eventTime(), u.positionPoint(),
+                                              u.eventId());
+            publishState(u.identity(), u.positionPoint(), u.eventTime());
+            if (reached) {
+                manager.markPublished(u.eventId());
+                published++;
+            }
+        }
+        return published;
     }
 
     /**

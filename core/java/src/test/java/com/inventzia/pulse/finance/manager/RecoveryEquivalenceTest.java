@@ -162,6 +162,152 @@ class RecoveryEquivalenceTest {
     }
 
     @Test
+    void aReleaseHappensAtTheSamePointLiveAndReplayed(@TempDir Path dir) {
+        // The measured divergence, as a regression. A held buy, the instrument arriving, a sell
+        // and another buy: live gave realised PnL of +50 and a restore gave -50, with identical
+        // final quantities. The actor released on instrument arrival while a restore released
+        // only after the whole journal had replayed, so the sell met a position in one ordering
+        // and an empty tracker in the other.
+        //
+        // Quantities agreeing is what made it dangerous: anything comparing only positions would
+        // have called the two runs equivalent.
+        Path jp = dir.resolve("order.jsonl");
+        PositionManager live = new PositionManager();
+        live.attachJournal(new EventJournal(jp));
+
+        live.accept(fill(CL_ALPHA, "b1", "BUY", 100, "10", 1_100L));      // held: no instrument
+        live.accept(cl(1_000L));                                          // releases b1
+        live.accept(fill(CL_ALPHA, "s1", "SELL", 100, "10.5", 1_200L));
+        live.accept(fill(CL_ALPHA, "b2", "BUY", 100, "11", 1_300L));
+
+        PositionSnapshot expected = live.trackerFor(CL_ALPHA).orElseThrow().snapshot();
+        // 100 units sold 0.50 above cost, at CL's multiplier of 1000. The sign is what matters:
+        // the sell met the released buy, so the profit is positive.
+        assertThat(expected.grossRealizedPnl()).isEqualByComparingTo(new BigDecimal("50000"));
+
+        // Replay the whole journal from nothing.
+        EventJournal reader = new EventJournal(jp);
+        PositionManager seed = new PositionManager();
+        seed.attachJournal(reader);
+        ManagerCheckpoint atZero = new ManagerCheckpoint(
+                ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+        PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
+
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
+                .as("identical, not merely the same quantity")
+                .isEqualTo(expected);
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().grossRealizedPnl())
+                .as("positive, as live: the release happened at the instrument's position both "
+                    + "times. Before the fix the restored run reported a loss of the same size")
+                .isEqualByComparingTo(new BigDecimal("50000"));
+    }
+
+    @Test
+    void anOperatorRetryIsReproducedBecauseEveryOfferIsJournalled(@TempDir Path dir) {
+        // A retry is an offer, so it is journalled, so replay reaches it at the same point. When
+        // the append was skipped for an event already known, an operator retry's application
+        // moment existed nowhere in the journal and replay could not reproduce it.
+        Path jp = dir.resolve("retry.jsonl");
+        PositionManager live = new PositionManager();
+        live.attachJournal(new EventJournal(jp));
+
+        // Held for a currency mismatch, which reference data does not clear.
+        Execution eur = new Execution(CL_ALPHA.key(), 1_100L, "q1", "CL", "alpha", "book1",
+                                      "ibkr", "BUY", 10L, new BigDecimal("50"), "EUR", "v",
+                                      null, null, null, null, null, null, null, null, null);
+        live.accept(cl(1_000L));
+        live.accept(eur);
+        live.accept(fill(CL_ALPHA, "b1", "BUY", 5, "10", 1_200L));
+        live.retry("q1");                                   // still blocked, but journalled
+        PositionSnapshot expected = live.trackerFor(CL_ALPHA).orElseThrow().snapshot();
+
+        EventJournal reader = new EventJournal(jp);
+        ManagerCheckpoint atZero = new ManagerCheckpoint(
+                ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+        PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
+
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot()).isEqualTo(expected);
+        assertThat(restored.stateOf("q1")).contains(EventState.HELD);
+    }
+
+    @Test
+    void incidentsCreatedAfterACheckpointSurviveTheRestart(@TempDir Path dir) {
+        // Blank ids returned before the append, and conflicting payloads skipped it because their
+        // business id already existed: two incidents live became zero restored.
+        Path jp = dir.resolve("inc.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "x1", "BUY", 10, "50", 1_100L));
+
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+
+        m.accept(fill(CL_ALPHA, "x1", "BUY", 99, "77", 1_100L));         // conflict
+        m.accept(new Execution(CL_ALPHA.key(), 1_100L, "   ", "CL", "alpha", "book1", "ibkr",
+                               "BUY", 1L, BigDecimal.ONE, "USD", "v",
+                               null, null, null, null, null, null, null, null, null));  // blank id
+        assertThat(m.quarantine().incidents()).hasSize(2);
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.quarantine().incidents())
+                .as("both, where neither survived before")
+                .hasSize(2);
+        assertThat(restored.quarantine().hasIncidentFor("x1")).isTrue();
+    }
+
+    @Test
+    void pendingPublicationsSurviveARestart(@TempDir Path dir) {
+        // The checkpoint always stored them and restore never read them back, so retaining an
+        // unpublished update worked within one process and not across a restart.
+        Path jp = dir.resolve("pend.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+
+        com.inventzia.pulse.finance.schemas.Position retained =
+                new com.inventzia.pulse.finance.schemas.Position(
+                        CL_ALPHA.key(), "alpha", "book1", "CL", 1_100L, 10L,
+                        new BigDecimal("50"), "ID_TRD");
+        Path file = dir.resolve("manager.json");
+        m.checkpoint(List.of(java.util.Map.<String, Datum>entry("ev-1", retained))).writeTo(file);
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.recoveredPendingPublications()).hasSize(1);
+        assertThat(restored.recoveredPendingPublications().get(0).getValue())
+                .as("the original immutable update, not a snapshot of today's state")
+                .isEqualTo(retained);
+    }
+
+    @Test
+    void aBookingReplayPerformedIsOwedToSubscribers(@TempDir Path dir) {
+        // Replay books without publishing, and a redelivery of those events is a duplicate that
+        // republishes nothing, so without this a restored run is silently ahead of its subscribers.
+        Path jp = dir.resolve("owed.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+
+        EventJournal reader = new EventJournal(jp);
+        ManagerCheckpoint atZero = new ManagerCheckpoint(
+                ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+        PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
+
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-1");
+        assertThat(restored.unannouncedUpdates().get(0).positionPoint()).isEqualTo("ID_TRD");
+    }
+
+    @Test
     void aHeldEventSurvivesTheRestartAndStillBooksWhenReleased(@TempDir Path dir) {
         // The out-of-order case, across a restart: a fill arrives before its instrument, is held,
         // the manager is checkpointed while it is still held, and the instrument arrives only
@@ -182,8 +328,9 @@ class RecoveryEquivalenceTest {
                 .contains(EventState.HELD);
         assertThat(restored.quarantine().size()).isOne();
 
-        restored.accept(cl(1_000L));
-        assertThat(restored.retryAll()).isOne();
+        assertThat(restored.accept(cl(1_000L)).appliedCount())
+                .as("the instrument releases it, at that point in the sequence")
+                .isOne();
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("10"));
     }
@@ -321,6 +468,68 @@ class RecoveryEquivalenceTest {
     }
 
     @Test
+    void aTornTailIsRepairedSoTheJournalStaysUsable(@TempDir Path dir) throws Exception {
+        // Ignoring a torn tail on read was not enough: the bytes stayed, the next append ran on
+        // after them, and a partial tail became corruption in the middle. Measured as a
+        // successful first recovery followed by a failed second one.
+        Path jp = dir.resolve("repair.jsonl");
+        EventJournal j = new EventJournal(jp);
+        PositionManager m = new PositionManager();
+        m.attachJournal(j);
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        j.close();
+
+        // The crash: a half-written record with no trailing separator.
+        Files.writeString(jp, Files.readString(jp)
+                + "{\"typeId\":\"com.inventzia.pulse.finance.schemas.orderfl");
+
+        // First recovery: the torn record is cut away, and the file is left usable.
+        PositionManager first = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+        assertThat(Files.readString(jp))
+                .as("repaired on open, not merely skipped on read")
+                .doesNotContain("orderfl\"");
+        assertThat(Files.readString(jp)).endsWith("\n");
+
+        // And the journal continues: more events, a new checkpoint, a second recovery.
+        EventJournal continued = new EventJournal(jp);
+        first.attachJournal(continued);
+        first.accept(fill(CL_ALPHA, "ev-2", "BUY", 5, "50", 1_200L));
+        Path second = dir.resolve("manager2.json");
+        first.checkpoint().writeTo(second);
+
+        PositionManager twice = PositionManager.restore(
+                ManagerCheckpoint.readFrom(second), new EventJournal(jp));
+        assertThat(twice.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .as("a second recovery succeeds, which it previously did not")
+                .isEqualByComparingTo(new BigDecimal("15"));
+    }
+
+    @Test
+    void aCompleteRecordThatWillNotDecodeIsCorruptionAndRefusesToOpen(@TempDir Path dir)
+            throws Exception {
+        // The distinction a trailing separator draws. A record that ends with one was fully
+        // written, so if it will not decode that is corruption, and appending on top would
+        // compound it. Conflating the two would either discard real records or refuse to start
+        // over a write that never completed.
+        Path jp = dir.resolve("corrupt.jsonl");
+        EventJournal j = new EventJournal(jp);
+        PositionManager m = new PositionManager();
+        m.attachJournal(j);
+        m.accept(cl(1_000L));
+        j.close();
+
+        Files.writeString(jp, Files.readString(jp) + "{\"not\":\"a datum envelope\"}\n");
+
+        assertThatThrownBy(() -> new EventJournal(jp))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("complete but undecodable");
+    }
+
+    @Test
     void aTruncatedFinalRecordIsDiscardedRatherThanFailingTheRestore(@TempDir Path dir)
             throws Exception {
         // A crash can leave a half-written line. That record is an event nobody was told had been
@@ -379,11 +588,13 @@ class RecoveryEquivalenceTest {
         EventJournal j = new EventJournal(dir.resolve("durable.jsonl"));
         PositionManager m = new PositionManager();
         m.attachJournal(j);
-        m.accept(cl(1_000L));
-        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        // A fill with no instrument: held, so nothing is booked and nothing forces the journal.
+        // A booked event does force, because its result is announced immediately and an
+        // announcement must not outrun durability.
+        m.accept(fill(CL_ALPHA, "ev-held", "BUY", 10, "50", 1_100L));
 
         assertThat(j.durablePosition())
-                .as("appending buffers; the cost of forcing is paid per boundary, not per record")
+                .as("appending a held event buffers; only a booking crosses the barrier")
                 .isLessThan(j.position());
 
         ManagerCheckpoint c = m.checkpoint();
@@ -392,6 +603,31 @@ class RecoveryEquivalenceTest {
                 .as("checkpoint() forced before it captured")
                 .isEqualTo(j.position());
         assertThat(c.journalPosition()).isEqualTo(j.durablePosition());
+    }
+
+    @Test
+    void aBookedEventIsDurableBeforeItsResultCanBeAnnounced(@TempDir Path dir) {
+        // An applied result carries a PositionUpdate and whoever receives it publishes at once,
+        // so the journal must already hold the event. Syncing only at checkpoint time protects
+        // the checkpoint and nothing announced in between: a host failure could lose an event
+        // subscribers had been told about.
+        EventJournal j = new EventJournal(dir.resolve("barrier.jsonl"));
+        PositionManager m = new PositionManager();
+        m.attachJournal(j);
+        m.accept(cl(1_000L));
+
+        // Held: nothing booked, so nothing crosses the barrier.
+        m.accept(new Execution(CL_BETA.key(), 1_100L, "ev-held", "CL", "beta", "book1", "ibkr",
+                               "BUY", 10L, new BigDecimal("50"), "EUR", "v",
+                               null, null, null, null, null, null, null, null, null));
+        assertThat(j.durablePosition()).isLessThan(j.position());
+
+        // Booked: the result is announceable, so the journal is forced first.
+        IngestionResult applied = m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_200L));
+        assertThat(applied.wasApplied()).isTrue();
+        assertThat(j.durablePosition())
+                .as("everything up to and including the booked event is on disk")
+                .isEqualTo(j.position());
     }
 
     @Test

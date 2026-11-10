@@ -94,7 +94,7 @@ class PositionManagerIdentityTest {
 
         Instrument renamed = new Instrument("CL", 2L, "FUT", "USD", BigDecimal.ONE, 0,
                                             4, "CME", "alt-id", "Energy", "Crude", "renamed");
-        assertThat(m.accept(renamed)).isTrue();
+        assertThat(m.accept(renamed).effective()).isTrue();
         assertThat(m.catalog().asOfTimeFor("CL")).contains(2L);
     }
 
@@ -102,7 +102,7 @@ class PositionManagerIdentityTest {
     void aSpecChangeBeforeAnyTrackerExistsIsFine() {
         PositionManager m = new PositionManager();
         m.accept(cl(1L, "1"));
-        assertThat(m.accept(cl(2L, "1000"))).isTrue();
+        assertThat(m.accept(cl(2L, "1000")).effective()).isTrue();
         assertThat(m.catalog().specFor("CL").orElseThrow().multiplier())
                 .isEqualByComparingTo(new BigDecimal("1000"));
     }
@@ -122,7 +122,7 @@ class PositionManagerIdentityTest {
         withPosition.accept(fill("f1", 1, "10"));
 
         // Legitimate for this manager: it holds no tracker for CL, so nothing is mid-flight.
-        assertThat(withoutPosition.accept(cl(2L, "1000"))).isTrue();
+        assertThat(withoutPosition.accept(cl(2L, "1000")).effective()).isTrue();
         assertThat(shared.specFor("CL").orElseThrow().multiplier())
                 .isEqualByComparingTo(new BigDecimal("1000"));
 
@@ -195,22 +195,27 @@ class PositionManagerIdentityTest {
         Execution e = fill("q1", 10, "50");
         assertThat(m.accept(e).kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
 
-        m.accept(cl(1L, "1"));
-        assertThat(m.accept(e).wasApplied()).isTrue();
+        assertThat(m.accept(cl(1L, "1")).appliedCount()).isOne();
         assertThat(m.quarantine().isHeld("q1")).as("held and booked cannot both be true").isFalse();
         assertThat(m.quarantine().size()).isZero();
+        assertThat(m.stateOf("q1")).contains(EventState.BOOKED);
     }
 
     @Test
     void retryIsTheManagersOperationAndTransitionsTheEntry() {
+        // retry() is for a hold that reference data does not clear: a currency mismatch here, so
+        // the instrument's arrival cannot release it and the explicit path is the only one.
         PositionManager m = new PositionManager();
-        m.accept(fill("q2", 10, "50"));
         m.accept(cl(1L, "1"));
+        Execution eur = new Execution(CL_ALPHA.key(), 1_100L, "q2", "CL", "alpha", "book1",
+                                      "ibkr", "BUY", 10L, new BigDecimal("50"), "EUR", "v",
+                                      null, null, null, null, null, null, null, null, null);
+        assertThat(m.accept(eur).kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
 
-        assertThat(m.retry("q2").orElseThrow().wasApplied()).isTrue();
-        assertThat(m.quarantine().isHeld("q2")).isFalse();
-        assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
-                .isEqualByComparingTo(new BigDecimal("10"));
+        assertThat(m.retry("q2").orElseThrow().kind())
+                .as("still blocked: a retry does not change the payload")
+                .isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(m.quarantine().isHeld("q2")).isTrue();
     }
 
     @Test
@@ -236,8 +241,11 @@ class PositionManagerIdentityTest {
         m.accept(fill("b", 2, "10"));
         assertThat(m.quarantine().size()).isEqualTo(2);
 
-        m.accept(cl(1L, "1"));
-        assertThat(m.retryAll()).isEqualTo(2);
+        // The instrument releases both, at its own point in the sequence, so retryAll afterwards
+        // has nothing left to do. That is the whole correction: a sweep at some later moment
+        // applied held events in a different order from the live run.
+        assertThat(m.accept(cl(1L, "1")).appliedCount()).isEqualTo(2);
+        assertThat(m.retryAll()).isZero();
         assertThat(m.quarantine().size()).isZero();
         assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("3"));
@@ -352,7 +360,7 @@ class PositionManagerIdentityTest {
         m.accept(cl(5L, "1"));
         m.accept(fill("f", 1, "10"));
 
-        assertThat(m.accept(cl(2L, "1000")))
+        assertThat(m.accept(cl(2L, "1000")).effective())
                 .as("older, so ignored: reported false, not thrown")
                 .isFalse();
         assertThat(m.catalog().asOfTimeFor("CL")).contains(5L);

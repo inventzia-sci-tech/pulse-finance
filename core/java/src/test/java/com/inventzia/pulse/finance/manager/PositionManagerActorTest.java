@@ -251,33 +251,35 @@ class PositionManagerActorTest {
     }
 
     @Test
-    void anExplicitRetryBooksAndPublishes() {
-        // retry() in isolation: the instrument is given straight to the manager, so the actor's
-        // own auto-release does not fire and this exercises the explicit path operators use.
+    void aReleaseGoingStraightToTheManagerIsAnnouncedWhenTheActorAdoptsIt() {
+        // The instrument given straight to the manager releases the fill there, so no publisher
+        // saw it: the event is BOOKED and nothing was announced. That is exactly what
+        // adoptRecoveredPublications is for, and the same situation replay leaves behind.
         PositionManager m = new PositionManager();
         Capturing a = new Capturing(m, POSITIONS);
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         assertThat(a.manager().stateOf("ev-1")).contains(EventState.HELD);
 
-        m.accept(clInstrument());                       // not via the actor: no auto-release
+        m.accept(clInstrument());                       // not via the actor
         assertThat(a.published).isEmpty();
+        assertThat(m.stateOf("ev-1")).contains(EventState.BOOKED);
 
-        assertThat(a.retry("ev-1").orElseThrow().wasApplied()).isTrue();
+        assertThat(a.adoptRecoveredPublications()).isOne();
         assertThat(a.published).hasSize(1);
-        assertThat(a.manager().stateOf("ev-1")).contains(EventState.PUBLISHED);
+        assertThat(m.stateOf("ev-1")).contains(EventState.PUBLISHED);
     }
 
     @Test
-    void retryAllBooksAndPublishesEachRelease() {
+    void severalReleasesGoingStraightToTheManagerAreAllAdopted() {
         PositionManager m = new PositionManager();
         Capturing a = new Capturing(m, POSITIONS);
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 5, "50"));
         m.accept(clInstrument());
 
-        assertThat(a.retryAll()).isEqualTo(2);
+        assertThat(a.adoptRecoveredPublications()).isEqualTo(2);
         assertThat(a.published).hasSize(2);
-        assertThat(m.quarantine().size()).isZero();
+        assertThat(m.bookedButUnpublished()).isEmpty();
     }
 
     @Test

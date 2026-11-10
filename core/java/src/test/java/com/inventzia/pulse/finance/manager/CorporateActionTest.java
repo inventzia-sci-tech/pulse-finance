@@ -206,6 +206,57 @@ class CorporateActionTest {
                 .isEqualByComparingTo(new BigDecimal("5"));
     }
 
+    @Test
+    void aSplitWithdrawsTheValuationUntilAPostSplitQuoteArrives() {
+        // Measured before the fix: 100 units bought at 10 and marked at 10, then a two-for-one,
+        // left 200 units still marked at the pre-split 10 and announced 1,000 of unrealized
+        // profit as AVAILABLE. The mark is a price per unit and the unit had just changed.
+        PositionManager m = managerWithPosition(100, "10");
+        m.accept(new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_150L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
+                null, null, null));
+
+        var before = m.positionStateFor(EQ, "ID_MARK", 1_150L).orElseThrow();
+        assertThat(before.valuationStatus()).isEqualTo("AVAILABLE");
+        assertThat(before.unrealizedPnl()).isEqualByComparingTo(BigDecimal.ZERO);
+
+        assertThat(m.accept(split("ca-1", 1, 2)).wasApplied()).isTrue();
+
+        var after = m.positionStateFor(EQ, "CACT", 1_200L).orElseThrow();
+        assertThat(after.signedPosition()).isEqualTo(200L);
+        assertThat(after.valuationStatus())
+                .as("withdrawn: there is no exact adjusted mark to compute, and the inverse of a "
+                    + "3-for-1 does not terminate")
+                .isEqualTo("NO_QUOTE");
+        assertThat(after.markPrice()).isNull();
+        assertThat(after.unrealizedPnl()).as("not 1,000 of invented profit").isNull();
+        assertThat(m.markFor("ACME")).isEmpty();
+
+        // A post-split quote restores valuation, at the new unit.
+        m.accept(new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_300L, "feed", "USD", new BigDecimal("5"), new BigDecimal("5"),
+                null, null, null));
+        var revalued = m.positionStateFor(EQ, "ID_MARK", 1_300L).orElseThrow();
+        assertThat(revalued.valuationStatus()).isEqualTo("AVAILABLE");
+        assertThat(revalued.markPrice()).isEqualByComparingTo(new BigDecimal("5"));
+        assertThat(revalued.unrealizedPnl())
+                .as("200 at a mark of 5 against a cost basis of 1000: flat, as it should be")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aRefusedSplitLeavesTheValuationAlone() {
+        // Only an applied split withdraws the mark: a fractional one changes nothing at all.
+        PositionManager m = managerWithPosition(5, "10");
+        m.accept(new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_150L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
+                null, null, null));
+
+        assertThat(m.accept(split("ca-1", 2, 3)).kind())
+                .isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(m.markFor("ACME")).as("untouched").isPresent();
+    }
+
     // ------------------------------------------------------------------
     // The boundary of what is implemented
     // ------------------------------------------------------------------

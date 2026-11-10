@@ -28,11 +28,15 @@ import java.util.Objects;
  * tracker at publication time by whoever holds the topic, because the manager deliberately knows
  * nothing about {@code Position} or about buses.
  *
+ * @param eventId       the event that moved it. Carried so a release, which the manager applies
+ *                      while handling an instrument rather than when the publisher offered it, can
+ *                      still be announced and marked published by whoever owns the topic
  * @param identity      whose position moved
  * @param eventTime     the business time of the event that moved it, never a clock reading
  * @param positionPoint why this position point exists, in the original PositionPoint vocabulary
  */
-public record PositionUpdate(AccountingIdentity identity, long eventTime, String positionPoint) {
+public record PositionUpdate(String eventId, AccountingIdentity identity, long eventTime,
+                             String positionPoint) {
 
     /** A fill moved the position. The original's code for a trade-driven point. */
     public static final String TRADE = "ID_TRD";
@@ -44,6 +48,7 @@ public record PositionUpdate(AccountingIdentity identity, long eventTime, String
     public static final String CORPORATE_ACTION = "CACT";
 
     public PositionUpdate {
+        Objects.requireNonNull(eventId, "eventId");
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(positionPoint, "positionPoint");
     }

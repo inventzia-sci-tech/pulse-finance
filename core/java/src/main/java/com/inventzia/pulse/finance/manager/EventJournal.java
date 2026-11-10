@@ -66,12 +66,19 @@ import java.util.UUID;
  * {@code BufferedWriter.flush()} alone would not do, because handing bytes to the operating system
  * survives the process dying and not the host failing.
  *
- * <h2>Partial tails</h2>
+ * <h2>Partial tails are repaired on open, not merely tolerated on read</h2>
  *
- * <p>A crash can leave the last line truncated. {@link #readFrom} discards a trailing line that is
- * not valid JSON rather than failing the restore, because a half-written record is an event that
- * was never acknowledged: the feed's business, not the journal's. A truncated line anywhere but at
- * the end is corruption and does fail.
+ * <p>A crash can leave the last record truncated. Opening the journal <b>truncates the file back to
+ * the last complete record</b> before any append is allowed. Tolerating it on read was not enough:
+ * the torn bytes stayed in place, the next append ran on after them, and what had been a partial
+ * tail became corruption in the middle of the journal. Measured as a successful first recovery
+ * followed by a failed second one.
+ *
+ * <p>Completeness is decided by the record separator, not by whether the content parses. A record
+ * that ends with a newline was fully written, so if it then fails to decode that is corruption and
+ * the journal refuses to open; a record with no trailing newline was interrupted mid-write, and is
+ * an event nobody was told had been accepted, so dropping it is correct. Conflating the two would
+ * either discard real records or refuse to start over a write that never completed.
  *
  * <p>Not thread-safe: owned by one manager on one dispatch thread.
  */
@@ -105,9 +112,10 @@ public final class EventJournal implements AutoCloseable {
                 sync();
             } else {
                 this.journalId = readHeaderId(path);
-                this.position = Files.size(path);
-                this.durablePosition = this.position;
-                channel.position(this.position);     // append, never overwrite
+                long repaired = truncateToLastCompleteRecord();
+                this.position = repaired;
+                this.durablePosition = repaired;
+                channel.position(repaired);          // append, never overwrite
             }
         } catch (IOException e) {
             throw new UncheckedIOException("cannot open journal " + path, e);
@@ -130,7 +138,14 @@ public final class EventJournal implements AutoCloseable {
         return position;
     }
 
-    /** Force everything appended so far to disk, advancing {@link #durablePosition}. */
+    /**
+     * Force everything appended so far to disk, advancing {@link #durablePosition}.
+     *
+     * <p>This is the barrier a publisher must cross before announcing a booking. {@link #append}
+     * deliberately does not force, so without it a host failure could lose an event that
+     * subscribers had already been told about: syncing before a checkpoint protects the
+     * checkpoint, and says nothing about announcements made in between.
+     */
     public void sync() {
         try {
             channel.force(true);
@@ -191,22 +206,54 @@ public final class EventJournal implements AutoCloseable {
             if (lineStart < fromPosition) {
                 continue;                                  // already folded into the checkpoint
             }
-            boolean last = i == lines.size() - 1;
             try {
                 events.add(codec.fromTaggedJson(line));
             } catch (RuntimeException malformed) {
-                if (last) {
-                    // A truncated final record is an event that was never acknowledged. Dropping
-                    // it is correct; failing the restore over it would be refusing to start
-                    // because of a write that, by definition, nobody was told had succeeded.
-                    break;
-                }
+                // An interrupted final record was already cut away when the journal was opened,
+                // so anything that fails here is a complete record that will not decode.
                 throw new IllegalStateException(
                         "journal " + path + " is corrupt at byte " + lineStart
-                        + ": a malformed record that is not the final line", malformed);
+                        + ": a complete record that will not decode", malformed);
             }
         }
         return events;
+    }
+
+    /**
+     * Cut the file back to the end of its last complete record, and verify what remains decodes.
+     *
+     * @return the repaired length, which is where appending resumes
+     * @throws IllegalStateException if a complete record fails to decode, which is corruption
+     *         rather than an interrupted write
+     */
+    private long truncateToLastCompleteRecord() throws IOException {
+        byte[] all = Files.readAllBytes(path);
+        int end = all.length;
+        while (end > 0 && all[end - 1] != '\n') {
+            end--;                                   // back over an interrupted final record
+        }
+        if (end != all.length) {
+            channel.truncate(end);
+            channel.force(true);
+        }
+
+        // Everything that remains ended with a separator, so every record was fully written. Any
+        // that will not decode is corruption, and starting on top of it would compound it.
+        String text = new String(all, 0, end, StandardCharsets.UTF_8);
+        String[] lines = text.isEmpty() ? new String[0] : text.split("\n", -1);
+        for (int i = 1; i < lines.length; i++) {      // 0 is the header
+            if (lines[i].isBlank()) continue;
+            try {
+                codec.fromTaggedJson(lines[i]);
+            } catch (RuntimeException corrupt) {
+                throw new IllegalStateException(
+                        "journal " + path + " holds a complete but undecodable record at line "
+                        + (i + 1) + ". A record that ends with a separator was fully written, so "
+                        + "this is corruption rather than an interrupted write, and appending on "
+                        + "top of it would compound it.", corrupt);
+            }
+        }
+        return end;
     }
 
     @Override

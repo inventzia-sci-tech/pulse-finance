@@ -147,13 +147,13 @@ class PositionManagerTest {
         m.accept(e);
 
         assertThat(m.quarantine().isHeld("ev-1")).isTrue();
-        m.accept(clInstrument());
 
-        // Re-offered, not released first: releasing before reapplying was the footgun that let a
-        // failed retry lose the record of why it was blocked, so the manager now owns resolution.
-        assertThat(m.accept(e).wasApplied())
-                .as("applied normally; nothing had to be undone")
-                .isTrue();
+        // The instrument arriving releases it, at that point in the sequence. Re-offering it
+        // afterwards is simply a duplicate, which is the correct report.
+        assertThat(m.accept(clInstrument()).appliedCount()).isOne();
+        assertThat(m.accept(e).kind())
+                .as("already applied when the instrument arrived")
+                .isEqualTo(IngestionResult.Kind.IGNORED_DUPLICATE);
         assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("10"));
     }
@@ -240,9 +240,13 @@ class PositionManagerTest {
         // unblocked retry is not swallowed as a duplicate.
         PositionManager m = new PositionManager();
         m.accept(fill("ev-1", "BUY", 10, "50"));
+        assertThat(m.quarantine().isHeld("ev-1")).isTrue();
 
-        m.accept(clInstrument());
-        assertThat(m.accept(fill("ev-1", "BUY", 10, "50")).wasApplied()).isTrue();
+        // Released when its instrument arrives, which is only possible because being held
+        // consumed no event id.
+        assertThat(m.accept(clInstrument()).appliedCount()).isOne();
+        assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .isEqualByComparingTo(new BigDecimal("10"));
     }
 
     // ------------------------------------------------------------------

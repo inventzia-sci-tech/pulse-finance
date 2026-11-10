@@ -98,6 +98,15 @@ public final class PositionManager {
     private EventJournal journal;
 
     /**
+     * Position points a previous run booked but never announced, read back from a checkpoint.
+     *
+     * <p>Carried so a restored publisher can adopt them. The checkpoint always stored them and
+     * nothing ever read them back, so retaining an unpublished update worked within one process
+     * and did not survive a restart, which is the half of the guarantee that matters.
+     */
+    private final List<Map.Entry<String, Datum>> recoveredPending = new java.util.ArrayList<>();
+
+    /**
      * The one record of what happened to every received event: held, booked, published.
      *
      * <p>Manager-wide, and that is the point. The kernel's applied-id set lives on each tracker,
@@ -149,9 +158,14 @@ public final class PositionManager {
      * rather than something a counterparty did, and it must not be absorbed silently: every
      * position in that instrument would be wrong. See {@link InstrumentCatalog#accept}.
      *
-     * @return whether this became the effective description
+     * <p><b>An effective description releases what was waiting on it</b>, and the released
+     * outcomes come back on the result. That belongs here rather than in a publisher because the
+     * release has to happen at the same point in the sequence live and replayed; see
+     * {@link ReferenceOutcome} for the divergence that proved it.
+     *
+     * @return whether this became the effective description, and what it released
      */
-    public boolean accept(Instrument instrument) {
+    public ReferenceOutcome accept(Instrument instrument) {
         Objects.requireNonNull(instrument, "instrument");
         InstrumentSpec incoming = InstrumentCatalog.toSpec(instrument);   // validates first
         Optional<InstrumentSpec> inForce = catalog.specFor(instrument.instrumentId());
@@ -179,13 +193,33 @@ public final class PositionManager {
                     + "yet. Descriptive changes are accepted, since they leave the spec equal.");
         }
         boolean effective = catalog.accept(instrument);
-        if (effective) {
-            instrumentsInForce.put(instrument.instrumentId(), instrument);
-            if (journal != null) {
-                journal.append(instrument);     // reference data is replayed like any other input
+        if (!effective) {
+            return ReferenceOutcome.of(false, List.of());
+        }
+        instrumentsInForce.put(instrument.instrumentId(), instrument);
+        if (journal != null) {
+            journal.append(instrument);         // reference data is replayed like any other input
+        }
+
+        // Release what was waiting, here and now, so a replay reaching this record releases at the
+        // same point. Only events for this instrument: another instrument's hold is not unblocked
+        // by this description, and retrying it would merely re-record why it is stuck.
+        List<IngestionResult> released = new java.util.ArrayList<>();
+        for (EventLedger.Entry held : ledger.inState(EventState.HELD)) {
+            if (instrument.instrumentId().equals(instrumentIdOf(held.payload()))) {
+                released.add(reoffer(held.payload()));
             }
         }
-        return effective;
+        return ReferenceOutcome.of(true, released);
+    }
+
+    /** The instrument an event concerns, or null for one that concerns none. */
+    private static String instrumentIdOf(Datum payload) {
+        if (payload instanceof Execution e) return e.instrumentId();
+        if (payload instanceof Cost c) return c.instrumentId();
+        if (payload instanceof CorpAction a) return a.instrumentId();
+        if (payload instanceof EventVoid v) return v.instrumentId();
+        return null;
     }
 
     /** Whether any tracker holds accounting for this instrument, under any strategy. */
@@ -314,6 +348,10 @@ public final class PositionManager {
                                         r.eventTime(), r.reason(),
                                         ManagerCheckpoint.decode(r.payload()));
         }
+        for (ManagerCheckpoint.PendingPublication pp : checkpoint.pending()) {
+            m.recoveredPending.add(Map.entry(pp.eventId(),
+                                             ManagerCheckpoint.decode(pp.position())));
+        }
 
         // Replay strictly after the boundary, through the ordinary entry points.
         EventJournal attached = m.journal;
@@ -322,9 +360,9 @@ public final class PositionManager {
             for (Datum d : journal.readFrom(checkpoint.journalPosition(), checkpoint.journalId())) {
                 m.reoffer(d);
             }
-            while (m.retryAll() > 0) {
-                // converge: a release can unblock another
-            }
+            // No trailing retryAll. Releases now happen where their instrument record is, so a
+            // sweep at the end would apply a held event at a different point in the sequence from
+            // the live run, which is exactly the divergence this arrangement removes.
         } finally {
             m.journal = attached;
         }
@@ -622,8 +660,19 @@ public final class PositionManager {
         if (drift.isPresent()) return drift.get();
 
         PositionTracker tracker = trackerFor(identity, spec.get());
-        return book(h, a, identity, PositionUpdate.CORPORATE_ACTION,
+        IngestionResult result = book(h, a, identity, PositionUpdate.CORPORATE_ACTION,
                     () -> tracker.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId()));
+        if (result.wasApplied()) {
+            // The mark is a price per unit, and the unit just changed. Keeping it reported 200
+            // units still marked at the pre-split 10, announcing 1,000 of unrealized profit as
+            // AVAILABLE, which is invented. Nor is there an exact adjusted mark to compute:
+            // dividing the old price by the ratio presumes the market agrees, and the inverse of
+            // a 3-for-1 does not terminate. So valuation is withdrawn until a quote arrives in
+            // post-split terms, and the position reports NO_QUOTE meanwhile, which is the
+            // distinction valuationStatus exists to make.
+            marks.remove(a.instrumentId());
+        }
+        return result;
     }
 
     /**
@@ -701,6 +750,56 @@ public final class PositionManager {
     /** Events booked but never announced: the ones a subscriber is missing. */
     public java.util.List<EventLedger.Entry> bookedButUnpublished() {
         return ledger.inState(EventState.BOOKED);
+    }
+
+    /**
+     * The exact position points a previous run retained but never published.
+     *
+     * <p>The original immutable updates, as they were when they happened. A restored publisher
+     * adopts these rather than recomputing from today's state, because republishing current
+     * figures under an old event time would announce a position point that never occurred.
+     */
+    public List<Map.Entry<String, Datum>> recoveredPendingPublications() {
+        return List.copyOf(recoveredPending);
+    }
+
+    /**
+     * What a subscriber is owed, derived from the ledger, for events this run booked but never
+     * announced.
+     *
+     * <p>Distinct from {@link #recoveredPendingPublications}. Those are updates a previous run had
+     * built and failed to send. These are bookings that replay performed, which no publisher ever
+     * saw: without them a restored run would be silently ahead of its subscribers, since the
+     * events are already applied and a redelivery is a duplicate that republishes nothing.
+     */
+    public List<PositionUpdate> unannouncedUpdates() {
+        List<PositionUpdate> out = new java.util.ArrayList<>();
+        for (EventLedger.Entry e : ledger.inState(EventState.BOOKED)) {
+            AccountingIdentity identity = identityOfPayload(e.payload());
+            if (identity == null) continue;
+            out.add(new PositionUpdate(e.eventId(), identity, e.eventTime(),
+                                       positionPointFor(e.typeId())));
+        }
+        return out;
+    }
+
+    private static AccountingIdentity identityOfPayload(Datum payload) {
+        if (payload instanceof Execution e) {
+            return new AccountingIdentity(e.strategyId(), e.portfolioId(), e.instrumentId());
+        }
+        if (payload instanceof Cost c) {
+            return new AccountingIdentity(c.strategyId(), c.portfolioId(), c.instrumentId());
+        }
+        if (payload instanceof CorpAction a) {
+            return new AccountingIdentity(a.strategyId(), a.portfolioId(), a.instrumentId());
+        }
+        return null;
+    }
+
+    private static String positionPointFor(String typeId) {
+        if (Cost.TYPE_ID.equals(typeId)) return PositionUpdate.CASH_FLOW;
+        if (CorpAction.TYPE_ID.equals(typeId)) return PositionUpdate.CORPORATE_ACTION;
+        return PositionUpdate.TRADE;
     }
 
     public Quarantine quarantine() {
@@ -798,6 +897,22 @@ public final class PositionManager {
      * @return a settled outcome, or empty to continue with validation
      */
     private Optional<IngestionResult> preCheck(EventHeader h, Datum payload) {
+        // Write-ahead, and on EVERY offer rather than only the first.
+        //
+        // Two measured failures came from being cleverer than this. Skipping the append when the
+        // event id was already known meant a conflicting payload was never journalled, and
+        // returning before the append meant a blank-id event was not either: two incidents live
+        // became zero after a restore. Skipping it on a re-offer meant an operator retry's
+        // application point was nowhere in the journal, so a replay could not reproduce when the
+        // release happened.
+        //
+        // The journal records offers in the order they were made, and a retry is an offer. The
+        // cost is a duplicated record when a feed redelivers a blocked event, which replay handles
+        // as the duplicate it is.
+        if (journal != null) {
+            journal.append(payload);
+        }
+
         if (h.eventId() == null || h.eventId().isBlank()) {
             // Retained as an incident under a generated receipt. A missing deduplication identity
             // stops it being booked; it must not stop the evidence of receipt being kept, which an
@@ -808,15 +923,6 @@ public final class PositionManager {
             String receipt = quarantine.recordIncident(h.eventId(), h.typeId(), h.sourceId(),
                                                        h.eventTime(), reason, payload);
             return Optional.of(IngestionResult.quarantined(reason + " [" + receipt + "]"));
-        }
-
-        // Write-ahead: recorded when offered, before the decision. Replay re-offers each record
-        // and the manager reaches the same decision again, because the decision is a function of
-        // the state and the record. Appended once, on first offer: a quarantine release re-offers
-        // an event whose position is already fixed.
-        if (journal != null && ledger.entry(h.eventId()).isEmpty()
-                && !quarantine.hasIncidentFor(h.eventId())) {
-            journal.append(payload);
         }
 
         Datum prior = ledger.payloadOf(h.eventId()).orElse(null);
@@ -902,11 +1008,23 @@ public final class PositionManager {
             ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
             return IngestionResult.duplicate(h.eventId());
         }
+        if (journal != null) {
+            // Cross the durability barrier before the result can be announced. An applied result
+            // carries a PositionUpdate and whoever receives it publishes immediately, so without
+            // this a host failure could lose an event subscribers had already been told about.
+            // Syncing only at checkpoint time protects the checkpoint and nothing in between.
+            //
+            // One force per booked event, which is the simple and correct arrangement. Batching is
+            // available without giving the property up, by holding updates until durablePosition
+            // covers their record, and is an optimisation to make when the cost is measured
+            // rather than assumed.
+            journal.sync();
+        }
         // One transition, so held-and-booked cannot both be true: the ledger is the only place
         // either is recorded, and it refuses to move backwards.
         ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
         return IngestionResult.applied(
-                new PositionUpdate(identity, h.eventTime(), positionPoint));
+                new PositionUpdate(h.eventId(), identity, h.eventTime(), positionPoint));
     }
 
     /**
