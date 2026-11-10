@@ -150,7 +150,25 @@ reader meets it as a known limit instead of discovering it through a rejected ro
 
 ## D3. Reconciliation equations
 
-**DECIDED and implemented.** Five terms, checked at runtime after every mutation.
+**DECIDED and implemented.** Seven terms when the unrealized change is expanded, checked at
+runtime after every mutation:
+
+```
+net PnL = realized
+        + unrealized - openingUnrealized
+        + income
+        - withholding
+        - fees
+        - basis adjustments
+```
+
+Income and withholding were added after the first five, because a cash distribution is neither
+trading profit nor an external contribution and the identity had no term for it. Booking a dividend
+as an external cash flow keeps the identity whole while excluding it from performance, which
+understates total return on a dividend-paying holding; booking it as realised PnL includes it while
+calling it trading profit. Withholding is accumulated separately from fees even though both
+subtract, because a reclaim needs tax distinguishable from commission, and folding them would be
+arithmetically right while destroying the only thing the distinction is for.
 
 ```
 equity(t)      = cash(t) + signedPosition(t) x mark(t) x multiplier
@@ -179,7 +197,42 @@ gain as this period's profit.
 round trip at an unchanged price with 7.50 of fees each way leaves gross trading PnL at exactly
 **0** while equity falls **15**.
 
-### The fifth term: corporate-action basis adjustment
+### Income and withholding: a paid cash distribution
+
+**Payment basis, and nothing is derived from the position held.** A distribution is booked when it
+is paid or debited, never when declared or when entitlement arises. Both amounts come from the
+source: entitlement is fixed at the record date and the position now may differ from the position
+then, so computing a dividend from current holdings would be wrong exactly when it mattered.
+
+**One atomic operation**, `applyCashDistribution(grossIncome, withholding, eventId)`. Not two
+calls: income and withholding share one business event id, so a second call would be suppressed by
+the shared applied-id set, booking the gross and silently dropping the tax, and even with separate
+ids a refusal between the two would leave the books half-posted. Everything is validated, then cash
+and both accumulators move together, then the id is recorded.
+
+**Signed income, positive withholding.** A short position is debited the distribution it owes, so
+income carries its direction in its sign. That is a deliberate departure from a fee, whose inputs
+must be positive, and the asymmetry is stated rather than discovered: conflating the two is what
+made a rebate unbookable. Withholding must be non-negative, because a refund or reclaim is a
+different event whose signed semantics are deliberately undefined in v1; the separate accumulator
+is what keeps one addable later without another change to the identity.
+
+**Three amounts that must agree exactly.** `CorpAction` carries `grossIncomeAmount`,
+`withholdingAmount` and `cashAddend`, and the manager refuses the message unless
+`cashAddend == grossIncomeAmount - withholdingAmount`. Three amounts that can disagree are three
+chances for the books to be wrong in a way nothing detects afterwards, so the redundancy is checked.
+
+**Deferred beyond v1, as a balance-sheet extension rather than a refinement of this term:**
+receivables and payables. Recognising entitlement needs a receivable, and the only assets the
+kernel knows are cash and the position, so a receivable has to enter `equity()` or net PnL is wrong
+between record date and payment. An unpaid obligation on a short is the same missing item. Both
+need a further term, not a change to this one.
+
+**Also deferred:** combined cash-and-share actions, held as unsupported. Booking one would have to
+be a single indivisible operation over both effects, and the kernel has one for each separately;
+splitting it into two bookings could leave the books half-posted.
+
+### The basis-adjustment term: corporate actions that move cost
 
 A spin-off transfers cost basis to another instrument. The notional falls with no cash, no trade and
 no fee, so unrealized PnL rises by the transferred amount while nothing was earned. Without the
@@ -236,7 +289,7 @@ four different marks including a negative one.
 ### What pins it
 
 `ReconciliationTest` (7 tests) plus the residual asserted zero at all 25 fixture checkpoints in both
-languages. Mutation-tested: dropping the fifth term, moving basis without recording it, resetting
+languages. Mutation-tested: dropping the adjustment term, moving basis without recording it, resetting
 the adjustment on restore, and corrupting a fee total are each detected, the last **only** by the
 runtime assertion.
 
@@ -274,7 +327,7 @@ order, it does not establish one.
 |---|---|
 | `cash`, `signedPosition`, `signedNotional` | position state; notional rather than VWAP so restoration cannot lose a division |
 | `grossRealizedPnl`, `cumulativeFees`, `cumulativeExternalCashFlow` | cumulative totals |
-| `cumulativeAdjustment` | the fifth term, monetary (notional removed x multiplier), without which a restored tracker fails the identity by exactly the transferred amount |
+| `cumulativeAdjustment` | the basis-adjustment term, monetary (notional removed x multiplier), without which a restored tracker fails the identity by exactly the transferred amount |
 | `openingEquity`, `openingUnrealizedPnl` | the reporting baseline |
 | `instrument` | the whole `InstrumentSpec` (`instrumentId`, `multiplier`, `currency`, `quantityScale`), not the multiplier alone: D1 put currency and quantity scale on the spec and the kernel enforces both |
 | `appliedEventIds` | one set across every mutating input, not executions alone (D4a); without it the first replayed event after recovery is counted twice |
@@ -556,7 +609,7 @@ rather than assumed. Plus the same test with several events at one timestamp.
 |---|---|---|
 | D1 | `InstrumentSpec` beside the events; whole-unit quantities in v1 | none (multiplier is already a constructor argument) |
 | D2 | exact addition; division at scale 12 `HALF_EVEN`; persisted 12; presentation per-currency | **Implemented**: scale-12 division and notional-based PnL; policy confirmation and persistence verification remain open |
-| D3 | the five-term identity, the fifth being the corporate-action basis adjustment | none (implemented and enforced) |
+| D3 | the reconciliation identity: realized, unrealized change, income, withholding, fees, basis adjustment | none (implemented and enforced) |
 | D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file | **yes**, partly implemented; the journal does not exist and four items remain unspecified, so not yet a protocol |
 | D5 | event-driven; synchronous read is an unguaranteed convenience | none yet (actor wrapper does not exist) |
 

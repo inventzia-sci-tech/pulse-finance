@@ -152,7 +152,31 @@ properties:
     format: decimal
     description: >
       Fees and charges accumulated, from the original's cumulFee. Renamed only. The fees term of
-      D3's five-term reconciliation identity.
+      D3's reconciliation identity.
+
+  cumulativeIncome:
+    type: number
+    format: decimal
+    description: >
+      Income earned on the holding since the reporting baseline, GROSS of withholding.
+
+      A term of the reconciliation identity in its own right (D3), because a distribution is
+      neither trading profit nor an external contribution. Signed: a short position is debited the
+      distribution it owes, so this can be negative.
+
+      A booked fact, so always present, and 0 when nothing has been distributed. Note the
+      difference from a null valuation field: zero income is a fact, where a null mark is an
+      absence.
+
+  cumulativeWithholding:
+    type: number
+    format: decimal
+    description: >
+      Tax withheld at source on that income since the reporting baseline, as a positive deduction.
+
+      Accumulated separately from cumulativeFees rather than folded into it: both subtract from net
+      PnL, so folding would be arithmetically correct and would destroy what the distinction is
+      for, which is that a reclaim needs tax distinguishable from commission.
 
   cumulativeExternalCashFlow:
     type: number
@@ -226,7 +250,7 @@ properties:
     type: number
     format: decimal
     description: >
-      Realized plus unrealized, with fees NOT deducted.
+      Realized plus unrealized, with fees, withholding and income all excluded.
 
       The legacy cumulPnl unchanged in value. Named Gross because that is what the legacy
       arithmetic computes: an earlier draft of the spec called it cumulativeNetPnl, which was
@@ -236,8 +260,9 @@ properties:
     type: number
     format: decimal
     description: >
-      cumulativeGrossPnl minus cumulativeFees: the figure D3's reconciliation identity actually
-      governs, and which the original never computed.
+      The figure D3's reconciliation identity actually governs, and which the original never
+      computed: cumulativeGrossPnl plus cumulativeIncome, minus cumulativeWithholding and
+      cumulativeFees.
 
       New. Null unless valuationStatus is AVAILABLE, for the same reason as gross.
 
@@ -255,6 +280,8 @@ required:
   - cash
   - cumulativeRealizedPnl
   - cumulativeFees
+  - cumulativeIncome
+  - cumulativeWithholding
   - cumulativeExternalCashFlow
   - valuationStatus
 

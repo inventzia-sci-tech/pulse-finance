@@ -72,7 +72,12 @@ public final class PositionStates {
         // rather than from the rounded VWAP, which is what keeps it exact.
         BigDecimal unrealized = valued ? tracker.unrealizedPnl(mark.price()) : null;
         BigDecimal gross = valued ? realized.add(unrealized) : null;
-        BigDecimal net = valued ? gross.subtract(tracker.cumulativeFees()) : null;
+        // The figure the identity governs: gross plus income, less withholding and fees.
+        BigDecimal net = valued
+                ? gross.add(tracker.cumulativeIncome())
+                       .subtract(tracker.cumulativeWithholding())
+                       .subtract(tracker.cumulativeFees())
+                : null;
 
         return new PositionState(
                 identity.key(),
@@ -90,6 +95,8 @@ public final class PositionStates {
                 tracker.cash(),
                 realized,
                 tracker.cumulativeFees(),
+                tracker.cumulativeIncome(),
+                tracker.cumulativeWithholding(),
                 tracker.cumulativeExternalCashFlow(),
                 valued ? AVAILABLE : NO_QUOTE,
                 valued ? mark.price() : null,

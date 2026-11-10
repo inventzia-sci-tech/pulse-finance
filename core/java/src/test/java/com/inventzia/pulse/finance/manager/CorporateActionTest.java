@@ -55,9 +55,19 @@ class CorporateActionTest {
 
     private static CorpAction action(String eventId, long pre, long aft, long shareAddend,
                                      String cash, String supersedes, String explanation) {
+        // A cash-only convenience: gross equals net, with nothing withheld.
+        return distribution(eventId, pre, aft, shareAddend, cash, "0", cash, supersedes,
+                            explanation);
+    }
+
+    /** Full control over the three amounts, including a deliberately inconsistent set. */
+    private static CorpAction distribution(String eventId, long pre, long aft, long shareAddend,
+                                           String gross, String withholding, String net,
+                                           String supersedes, String explanation) {
         return new CorpAction(EQ.key(), 1_200L, eventId, "CA-1", supersedes, "ACME",
                               "alpha", "book1", "ibkr", explanation,
-                              pre, aft, shareAddend, new BigDecimal(cash));
+                              pre, aft, shareAddend, new BigDecimal(net),
+                              new BigDecimal(gross), new BigDecimal(withholding));
     }
 
     private static CorpAction split(String eventId, long pre, long aft) {
@@ -261,20 +271,178 @@ class CorporateActionTest {
     // The boundary of what is implemented
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // Paid cash distributions
+    // ------------------------------------------------------------------
+
     @Test
-    void aCashEffectIsHeldBecauseTheBookingPolicyIsNotSettled() {
-        // A cash dividend is income, and the five-term identity has no income term. Held rather
-        // than guessed: external cash flow would exclude it from performance, realised PnL would
-        // call it trading profit.
+    void aDividendBooksIncomeAndWithholdingAndNetCashTogether() {
+        // 1000 gross, 150 withheld, 850 received. Cash moves by the net; income accrues gross;
+        // withholding accrues separately so a reclaim can distinguish tax from commission.
         PositionManager m = managerWithPosition(100, "10");
-        IngestionResult r = m.accept(
-                action("ca-1", 1, 1, 0L, "250", null, "quarterly cash dividend"));
+        BigDecimal cashBefore = m.trackerFor(EQ).orElseThrow().cash();
+
+        IngestionResult r = m.accept(distribution("ca-1", 1, 1, 0L, "1000", "150", "850",
+                                                  null, "quarterly cash dividend"));
+        assertThat(r.wasApplied()).isTrue();
+
+        PositionTracker t = m.trackerFor(EQ).orElseThrow();
+        assertThat(t.cash()).isEqualByComparingTo(cashBefore.add(new BigDecimal("850")));
+        assertThat(t.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(t.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
+        assertThat(t.cumulativeFees()).as("tax is not a fee").isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(t.signedPosition()).as("a distribution moves no quantity")
+                .isEqualByComparingTo(new BigDecimal("100"));
+        assertThat(t.signedNotional()).as("and no cost basis")
+                .isEqualByComparingTo(new BigDecimal("1000"));
+    }
+
+    @Test
+    void theIdentityHoldsAcrossADistribution() {
+        // The seven-term check, at several marks. Income adds and withholding subtracts, and cash
+        // moved by the difference, so the residual is unmoved.
+        PositionTracker t = PositionTracker.startingFlat(InstrumentSpec.cash("ACME", "USD"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("10"), "ev-1");
+        t.applyFee(new BigDecimal("7"), "fee-1");
+        t.applyCashDistribution(new BigDecimal("1000"), new BigDecimal("150"), "ca-1");
+
+        for (String mark : new String[]{"0", "10", "12.5", "-3"}) {
+            assertThat(t.reconciliationDiscrepancy(new BigDecimal(mark)))
+                    .as("residual at mark %s", mark)
+                    .isEqualByComparingTo(BigDecimal.ZERO);
+        }
+    }
+
+    @Test
+    void aRefusedDistributionMovesNothingAtAll() {
+        // Atomicity from the failure side: validation completes before anything is committed, so
+        // a refusal leaves cash and both accumulators untouched and the event id unclaimed.
+        PositionTracker t = PositionTracker.startingFlat(InstrumentSpec.cash("ACME", "USD"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("10"), "ev-1");
+        BigDecimal cashBefore = t.cash();
+
+        assertThatThrownBy(() -> t.applyCashDistribution(
+                new BigDecimal("1000"), new BigDecimal("-150"), "ca-1"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("withholding must not be negative")
+                .hasMessageContaining("reclaim");
+
+        assertThat(t.cash()).isEqualByComparingTo(cashBefore);
+        assertThat(t.cumulativeIncome()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(t.cumulativeWithholding()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(t.hasApplied("ca-1")).as("so a corrected retry is not swallowed").isFalse();
+    }
+
+    @Test
+    void oneEventIdBooksTheWholeDistributionExactlyOnce() {
+        // Why this is one operation and not two. Income and withholding share one business event
+        // id, so two calls would have the second suppressed by the shared applied-id set: the
+        // gross booked and the tax silently dropped.
+        PositionTracker t = PositionTracker.startingFlat(InstrumentSpec.cash("ACME", "USD"));
+        t.applyTrade(Side.BUY, new BigDecimal("100"), new BigDecimal("10"), "ev-1");
+
+        assertThat(t.applyCashDistribution(new BigDecimal("1000"), new BigDecimal("150"), "ca-1"))
+                .isTrue();
+        assertThat(t.applyCashDistribution(new BigDecimal("1000"), new BigDecimal("150"), "ca-1"))
+                .as("reported, not applied again")
+                .isFalse();
+
+        assertThat(t.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(t.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
+        assertThat(t.cash()).isEqualByComparingTo(new BigDecimal("-150"));   // -1000 + 850
+    }
+
+    @Test
+    void aShortPositionIsDebitedTheDistributionItOwes() {
+        // Signed income, which is the departure from a fee: the sign carries the direction.
+        PositionManager m = new PositionManager();
+        m.accept(acme());
+        m.accept(new Execution(EQ.key(), 1_100L, "ev-1", "ACME", "alpha", "book1", "ibkr",
+                               "SELL", 100L, new BigDecimal("10"), "USD", "v-1",
+                               null, null, null, null, null, null, null, null, null));
+        BigDecimal cashBefore = m.trackerFor(EQ).orElseThrow().cash();
+
+        IngestionResult r = m.accept(distribution("ca-1", 1, 1, 0L, "-1000", "0", "-1000",
+                                                  null, "dividend owed on a short"));
+        assertThat(r.wasApplied()).isTrue();
+
+        PositionTracker t = m.trackerFor(EQ).orElseThrow();
+        assertThat(t.cash()).as("debited").isEqualByComparingTo(cashBefore.subtract(new BigDecimal("1000")));
+        assertThat(t.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("-1000"));
+        assertThat(t.reconciliationDiscrepancy(new BigDecimal("10")))
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void theThreeAmountsMustAgreeExactly() {
+        // Three amounts that can disagree are three chances for the books to be wrong in a way
+        // nothing detects afterwards.
+        PositionManager m = managerWithPosition(100, "10");
+        IngestionResult r = m.accept(distribution("ca-1", 1, 1, 0L, "1000", "150", "900",
+                                                  null, "net does not match"));
 
         assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
-        assertThat(r.detail()).contains("income").contains("none for income");
-        assertThat(r.detail()).contains("quarterly cash dividend");
-        assertThat(m.trackerFor(EQ).orElseThrow().cash())
-                .as("nothing booked").isEqualByComparingTo(new BigDecimal("-1000"));
+        assertThat(r.detail()).contains("the amounts disagree").contains("850");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aNegativeWithholdingIsHeldBecauseAReclaimIsNotDefined() {
+        PositionManager m = managerWithPosition(100, "10");
+        IngestionResult r = m.accept(distribution("ca-1", 1, 1, 0L, "1000", "-150", "1150",
+                                                  null, "tax reclaim"));
+
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("negative").contains("undefined in v1");
+    }
+
+    @Test
+    void aCombinedCashAndShareActionIsHeldAsUnsupported() {
+        // Booking it would have to be one indivisible operation over both, and the kernel has one
+        // for each separately: splitting it could leave the books half-posted.
+        PositionManager m = managerWithPosition(100, "10");
+        IngestionResult r = m.accept(distribution("ca-1", 1, 2, 0L, "1000", "0", "1000",
+                                                  null, "split with a cash component"));
+
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("both a cash and a share effect")
+                .contains("half-posted");
+        assertThat(m.trackerFor(EQ).orElseThrow().signedPosition())
+                .isEqualByComparingTo(new BigDecimal("100"));
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aDistributionOnAnUnheldPositionIsHeldNotIgnored() {
+        PositionManager m = new PositionManager();
+        m.accept(acme());
+        IngestionResult r = m.accept(distribution("ca-1", 1, 1, 0L, "100", "0", "100",
+                                                  null, "dividend"));
+
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("nothing for this distribution to be paid on")
+                .contains("record date");
+    }
+
+    @Test
+    void thePublishedStateCarriesIncomeAndWithholdingAndNetsThemIntoPnl() {
+        PositionManager m = managerWithPosition(100, "10");
+        m.accept(distribution("ca-1", 1, 1, 0L, "1000", "150", "850", null, "dividend"));
+        m.accept(new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_300L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
+                null, null, null));
+
+        var state = m.positionStateFor(EQ, "CACT", 1_300L).orElseThrow();
+        assertThat(state.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(state.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
+        assertThat(state.cumulativeGrossPnl())
+                .as("gross excludes income, withholding and fees alike")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(state.cumulativeNetPnl())
+                .as("net is gross + income - withholding - fees: 0 + 1000 - 150 - 0")
+                .isEqualByComparingTo(new BigDecimal("850"));
     }
 
     @Test

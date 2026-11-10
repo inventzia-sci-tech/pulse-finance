@@ -44,8 +44,22 @@ description: >
   action; eventTime is when it reached the engine and is the only one that orders anything, for the
   same reason the replay boundary is a journal position rather than a timestamp.
 
+  AN EFFECTED ACTION, NEVER A DECLARATION OR AN ENTITLEMENT. Every message of this type describes
+  something that has happened: shares already split, cash already paid or debited. A declaration
+  and a record-date entitlement are different facts with different consequences, and recognising
+  entitlement would need a receivable, which is a balance-sheet item the accounting does not have:
+  cash and the position are its only assets, so a receivable has to enter equity or net PnL is
+  wrong between record date and payment. Payables on a short that owes but has not yet paid are
+  the same missing item. Both are deferred beyond v1, and an adapter must not map a declaration to
+  this type.
+
+  COMBINED CASH AND SHARE EFFECTS ARE NOT SUPPORTED IN V1. An action that both scales the quantity
+  and pays cash is held rather than booked, because applying it would have to be one indivisible
+  operation over both and the kernel has one for each separately. Held rather than split into two
+  bookings, which could leave the books half-posted.
+
   WHAT THIS CANNOT EXPRESS, DELIBERATELY. A spin-off moves cost basis to a DIFFERENT instrument
-  without changing quantity or cash, which is what applyBasisAdjustment and the fifth term of the
+  without changing quantity or cash, which is what applyBasisAdjustment and the basis-adjustment term of the
   reconciliation identity exist for. None of the three factors describes it: each acts within one
   instrument, while a basis transfer names two and must balance across them. The initial scope is
   therefore narrowed to the three factors, and a basis transfer stays the separate input it is
@@ -164,16 +178,45 @@ properties:
     type: number
     format: decimal
     description: >
-      Cash added, positive or negative: a cash dividend, or a charge attached to the action. 0 is
-      neutral.
+      The NET cash this distribution moves: what actually arrives, or is debited. 0 is neutral.
 
-      Exact decimal. Note that how this is BOOKED is an open policy decision rather than an
-      oversight: a cash dividend is income, and the five-term identity has terms for trading
-      profit, fees, external cash flow and basis adjustment but none for income. Booking it as an
-      external cash flow keeps the identity whole while excluding it from performance, which
-      understates total return on a dividend-paying holding; booking it as realised PnL includes it
-      in performance while calling it trading profit, which it is not. Until that is settled the
-      manager refuses a non-zero cashAddend and says so, rather than picking one silently.
+      Exactly grossIncomeAmount minus withholdingAmount, and the manager refuses the message if it
+      is not: three amounts that can disagree are three chances for the books to be wrong in a way
+      nothing detects, so the redundancy is checked rather than trusted.
+
+      Booked through the income and withholding terms of the reconciliation identity (D3). A
+      distribution is neither trading profit nor an external contribution: booking it as an
+      external cash flow would keep the identity whole while excluding it from performance, which
+      understates total return on a dividend-paying holding, and booking it as realised PnL would
+      include it while calling it trading profit.
+
+  grossIncomeAmount:
+    type: number
+    format: decimal
+    description: >
+      Income before tax, SIGNED. Positive when a holding is paid; negative when a short position
+      is debited, since the holder of a short owes the distribution.
+
+      Signed deliberately, unlike a fee, which must be positive. The sign carries the direction,
+      and conflating the two is what made a rebate unbookable through the fee path.
+
+      Never derived from the position held. Entitlement is fixed at the record date and the
+      position now may differ from the position then, so computing a distribution from current
+      holdings would be wrong exactly when it mattered. The source supplies it.
+
+  withholdingAmount:
+    type: number
+    format: decimal
+    description: >
+      Tax withheld at source, as a POSITIVE deduction, or 0 when none was withheld.
+
+      Accumulated separately from fees rather than folded into them. Both subtract from net PnL, so
+      folding would be arithmetically correct and would destroy the only thing the distinction is
+      for: a reclaim needs tax distinguishable from commission.
+
+      Negative is refused. A refund or reclaim is a different event whose signed semantics are
+      deliberately undefined in v1; the separate accumulator is what keeps one addable later
+      without a further change to the identity.
 
 required:
   - accountingKey
@@ -189,5 +232,7 @@ required:
   - shareAftUnit
   - shareAddend
   - cashAddend
+  - grossIncomeAmount
+  - withholdingAmount
 
 additionalProperties: false

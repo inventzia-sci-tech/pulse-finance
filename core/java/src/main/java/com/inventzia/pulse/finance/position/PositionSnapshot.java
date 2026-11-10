@@ -62,6 +62,8 @@ public record PositionSnapshot(BigDecimal cash,
                                BigDecimal signedNotional,
                                BigDecimal grossRealizedPnl,
                                BigDecimal cumulativeFees,
+                               BigDecimal cumulativeIncome,
+                               BigDecimal cumulativeWithholding,
                                BigDecimal cumulativeExternalCashFlow,
                                BigDecimal cumulativeAdjustment,
                                BigDecimal openingEquity,
@@ -75,6 +77,13 @@ public record PositionSnapshot(BigDecimal cash,
         Objects.requireNonNull(signedNotional, "signedNotional");
         Objects.requireNonNull(grossRealizedPnl, "grossRealizedPnl");
         Objects.requireNonNull(cumulativeFees, "cumulativeFees");
+        // The one leniency in this record, and it exists for exactly one reason: a checkpoint
+        // written before the income and withholding terms existed has no field for them, and the
+        // true value in that file is zero, because the terms it predates could not have been
+        // non-zero. The kernel never produces null for either, so nothing else relies on this.
+        cumulativeIncome = cumulativeIncome == null ? BigDecimal.ZERO : cumulativeIncome;
+        cumulativeWithholding = cumulativeWithholding == null
+                ? BigDecimal.ZERO : cumulativeWithholding;
         Objects.requireNonNull(cumulativeExternalCashFlow, "cumulativeExternalCashFlow");
         Objects.requireNonNull(cumulativeAdjustment, "cumulativeAdjustment");
         Objects.requireNonNull(openingEquity, "openingEquity");

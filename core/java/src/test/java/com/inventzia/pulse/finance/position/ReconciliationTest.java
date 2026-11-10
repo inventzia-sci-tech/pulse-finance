@@ -18,7 +18,7 @@ import java.math.BigDecimal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The five-term identity, the adjustment term, and the runtime check (D3). */
+/** The reconciliation identity, the adjustment term, and the runtime check (D3). */
 class ReconciliationTest {
 
     private static final InstrumentSpec ACME = InstrumentSpec.cash("ACME", "USD");
@@ -49,7 +49,7 @@ class ReconciliationTest {
     @Test
     void aBasisTransferKeepsTheIdentityExact() {
         // The spin-off case: basis leaves with no cash, no trade and no fee. Unrealized rises by
-        // the transferred amount, and the fifth term is what stops that reading as profit.
+        // the transferred amount, and the adjustment term is what stops that reading as profit.
         PositionTracker t = withPosition();
         BigDecimal before = t.unrealizedPnl(new BigDecimal("50"));
         BigDecimal netBefore = t.netPnl(new BigDecimal("50"));
@@ -158,7 +158,7 @@ class ReconciliationTest {
         // Recorded as arithmetic rather than as a claim: scaling the position by r while
         // preserving the notional and dividing the mark by r leaves unrealized and equity
         // unchanged, so splits balance on the original four terms. There is deliberately no
-        // split input yet; this documents why one would not need the fifth term.
+        // split input yet; this documents why one would not need the adjustment term.
         BigDecimal position = new BigDecimal("100");
         BigDecimal notional = new BigDecimal("5000");
         BigDecimal mark = new BigDecimal("60");

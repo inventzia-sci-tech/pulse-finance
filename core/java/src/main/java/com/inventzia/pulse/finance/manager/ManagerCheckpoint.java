@@ -87,8 +87,19 @@ public record ManagerCheckpoint(
         Map<String, Mark> marks,
         List<PendingPublication> pending) {
 
-    /** Checked on read. A file from a future version is refused rather than misread. */
-    public static final int CURRENT_VERSION = 1;
+    /** What this code writes. A file from a future version is refused rather than misread. */
+    public static final int CURRENT_VERSION = 2;
+
+    /**
+     * The oldest version this code can read.
+     *
+     * <p>Version 1 predates the income and withholding terms, and is readable because the true
+     * value of both in such a file is zero: terms that did not exist could not have been non-zero.
+     * {@link PositionSnapshot} defaults them for exactly this reason, which is the one leniency in
+     * that record. A file from a version this code does not know is refused, because a field it
+     * cannot see is state that would be silently dropped.
+     */
+    public static final int OLDEST_READABLE_VERSION = 1;
 
     /** One ledger entry, with its payload as tagged JSON. */
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -155,11 +166,12 @@ public record ManagerCheckpoint(
         try {
             ManagerCheckpoint c = mapper().readValue(
                     Files.readString(path, StandardCharsets.UTF_8), ManagerCheckpoint.class);
-            if (c.version() != CURRENT_VERSION) {
+            if (c.version() < OLDEST_READABLE_VERSION || c.version() > CURRENT_VERSION) {
                 throw new IllegalStateException(
-                        "checkpoint " + path + " is version " + c.version() + ", not "
-                        + CURRENT_VERSION + ". Refused rather than misread: a field this version "
-                        + "does not know about is state that would be silently dropped.");
+                        "checkpoint " + path + " is version " + c.version() + ", and this code "
+                        + "reads " + OLDEST_READABLE_VERSION + " to " + CURRENT_VERSION
+                        + ". Refused rather than misread: a field this version does not know "
+                        + "about is state that would be silently dropped.");
             }
             return c;
         } catch (IOException e) {

@@ -48,6 +48,8 @@ public record PositionState(
     @JsonProperty(value = "cash", required = true) BigDecimal cash,
     @JsonProperty(value = "cumulativeRealizedPnl", required = true) BigDecimal cumulativeRealizedPnl,
     @JsonProperty(value = "cumulativeFees", required = true) BigDecimal cumulativeFees,
+    @JsonProperty(value = "cumulativeIncome", required = true) BigDecimal cumulativeIncome,
+    @JsonProperty(value = "cumulativeWithholding", required = true) BigDecimal cumulativeWithholding,
     @JsonProperty(value = "cumulativeExternalCashFlow", required = true) BigDecimal cumulativeExternalCashFlow,
     @JsonProperty(value = "valuationStatus", required = true) String valuationStatus,
     @JsonProperty("markPrice") @Nullable BigDecimal markPrice,
@@ -71,6 +73,8 @@ public record PositionState(
         cash = Objects.requireNonNull(cash, "cash");
         cumulativeRealizedPnl = Objects.requireNonNull(cumulativeRealizedPnl, "cumulativeRealizedPnl");
         cumulativeFees = Objects.requireNonNull(cumulativeFees, "cumulativeFees");
+        cumulativeIncome = Objects.requireNonNull(cumulativeIncome, "cumulativeIncome");
+        cumulativeWithholding = Objects.requireNonNull(cumulativeWithholding, "cumulativeWithholding");
         cumulativeExternalCashFlow = Objects.requireNonNull(cumulativeExternalCashFlow, "cumulativeExternalCashFlow");
         valuationStatus = Objects.requireNonNull(valuationStatus, "valuationStatus");
     }

@@ -101,7 +101,7 @@ class CostTest {
     @Test
     void aPositiveCostBooksThroughTheCurrencyCheckedEntryPoint() {
         // The one entry point the schema names. Booking reduces cash and accumulates the fees
-        // term, and the five-term identity still holds, which assertReconciled checks internally.
+        // term, and the identity still holds, which assertReconciled checks internally.
         PositionTracker t = PositionTracker.startingFlat(InstrumentSpec.cash("CL", "USD"));
         t.applyTrade(Side.BUY, new BigDecimal("10"), new BigDecimal("50"), "fill-1");
         BigDecimal cashBefore = t.cash();

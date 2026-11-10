@@ -60,7 +60,14 @@ DERIVED, not carried: signedNotional divided by signedPosition at scale 12, whic
     cumulative_realized_pnl: Decimal = Field(alias="cumulativeRealizedPnl")
     """Realized trading PnL, gross of fees, since the reporting baseline. The original's cumulRealzdPnl, renamed only"""
     cumulative_fees: Decimal = Field(alias="cumulativeFees")
-    """Fees and charges accumulated, from the original's cumulFee. Renamed only. The fees term of D3's five-term reconciliation identity"""
+    """Fees and charges accumulated, from the original's cumulFee. Renamed only. The fees term of D3's reconciliation identity"""
+    cumulative_income: Decimal = Field(alias="cumulativeIncome")
+    """Income earned on the holding since the reporting baseline, GROSS of withholding.
+A term of the reconciliation identity in its own right (D3), because a distribution is neither trading profit nor an external contribution. Signed: a short position is debited the distribution it owes, so this can be negative.
+A booked fact, so always present, and 0 when nothing has been distributed. Note the difference from a null valuation field: zero income is a fact, where a null mark is an absence"""
+    cumulative_withholding: Decimal = Field(alias="cumulativeWithholding")
+    """Tax withheld at source on that income since the reporting baseline, as a positive deduction.
+Accumulated separately from cumulativeFees rather than folded into it: both subtract from net PnL, so folding would be arithmetically correct and would destroy what the distinction is for, which is that a reclaim needs tax distinguishable from commission"""
     cumulative_external_cash_flow: Decimal = Field(alias="cumulativeExternalCashFlow")
     """Cash paid in or taken out that is not trading profit, from the original's cumulCashPaidRcvd. Renamed to match D3's vocabulary"""
     valuation_status: str = Field(alias="valuationStatus")
@@ -83,10 +90,10 @@ These are the two Money fields the original carried WITHOUT its own (S) marker, 
     """Mark-to-market profit on the open position: (signedPosition x markPrice - signedNotional) x multiplier, computed exactly from the notional rather than from the rounded VWAP.
 Null unless valuationStatus is AVAILABLE, because it is the figure the mark produces"""
     cumulative_gross_pnl: Optional[Decimal] = Field(None, alias="cumulativeGrossPnl")
-    """Realized plus unrealized, with fees NOT deducted.
+    """Realized plus unrealized, with fees, withholding and income all excluded.
 The legacy cumulPnl unchanged in value. Named Gross because that is what the legacy arithmetic computes: an earlier draft of the spec called it cumulativeNetPnl, which was wrong. Null unless valuationStatus is AVAILABLE, since unrealized is a term of it"""
     cumulative_net_pnl: Optional[Decimal] = Field(None, alias="cumulativeNetPnl")
-    """cumulativeGrossPnl minus cumulativeFees: the figure D3's reconciliation identity actually governs, and which the original never computed.
+    """The figure D3's reconciliation identity actually governs, and which the original never computed: cumulativeGrossPnl plus cumulativeIncome, minus cumulativeWithholding and cumulativeFees.
 New. Null unless valuationStatus is AVAILABLE, for the same reason as gross"""
 
     # -- Datum protocol ---------------------------------------------------

@@ -426,7 +426,8 @@ class RecoveryEquivalenceTest {
         m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
-                "2-for-1 split", 1L, 2L, 0L, BigDecimal.ZERO));
+                "2-for-1 split", 1L, 2L, 0L, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.ZERO));
         assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("20"));
 
@@ -446,6 +447,98 @@ class RecoveryEquivalenceTest {
                 .isEqualByComparingTo(new BigDecimal("20"));
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
                 .isEqualTo(m.trackerFor(CL_ALPHA).orElseThrow().snapshot());
+    }
+
+    @Test
+    void aCashDistributionSurvivesARestartAndIsNotBookedTwice(@TempDir Path dir) {
+        // Both accumulators have to come back, and the event has to be recognised on replay: a
+        // dividend booked twice would double income and withholding while cash moved twice too,
+        // leaving the identity whole and the figures wrong.
+        Path jp = dir.resolve("dist.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
+                CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
+                "dividend", 1L, 1L, 0L, new BigDecimal("850"),
+                new BigDecimal("1000"), new BigDecimal("150")));
+
+        PositionSnapshot expected = m.trackerFor(CL_ALPHA).orElseThrow().snapshot();
+        assertThat(expected.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(expected.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
+
+        // A boundary before the distribution, so replay re-offers it.
+        ManagerCheckpoint c = m.checkpoint();
+        Path file = dir.resolve("manager.json");
+        new ManagerCheckpoint(c.version(), c.journalId(), 0L, c.accounting(), c.ledger(),
+                              c.incidents(), c.instruments(), c.marks(), c.pending())
+                .writeTo(file);
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
+                .as("identical: income and withholding counted once each")
+                .isEqualTo(expected);
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow()
+                        .reconciliationDiscrepancy(new BigDecimal("50")))
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void bothAccumulatorsRoundTripThroughTheCheckpointFile(@TempDir Path dir) {
+        Path jp = dir.resolve("acc.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
+                CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
+                "dividend", 1L, 1L, 0L, new BigDecimal("850"),
+                new BigDecimal("1000"), new BigDecimal("150")));
+
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        ManagerCheckpoint read = ManagerCheckpoint.readFrom(file);
+
+        assertThat(read.version()).isEqualTo(2);
+        PositionSnapshot snap = read.accounting().get(CL_ALPHA.key());
+        assertThat(snap.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
+        assertThat(snap.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
+    }
+
+    @Test
+    void aVersionOneCheckpointStillReadsWithTheNewTermsAtZero(@TempDir Path dir) throws Exception {
+        // Compatibility, and it is safe for a specific reason rather than by convention: terms
+        // that did not exist when the file was written could not have been non-zero.
+        Path jp = dir.resolve("v1.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+
+        // Rewrite as a version-1 file: version 1, and the two accumulators absent entirely.
+        String json = Files.readString(file)
+                .replace("\"version\" : 2", "\"version\" : 1")
+                .replaceAll("\\s*\"cumulativeIncome\" : [^,]+,", "")
+                .replaceAll("\\s*\"cumulativeWithholding\" : [^,]+,", "");
+        assertThat(json).doesNotContain("cumulativeIncome");
+        Files.writeString(file, json);
+
+        ManagerCheckpoint read = ManagerCheckpoint.readFrom(file);
+        assertThat(read.version()).isEqualTo(1);
+        PositionSnapshot snap = read.accounting().get(CL_ALPHA.key());
+        assertThat(snap.cumulativeIncome()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(snap.cumulativeWithholding()).isEqualByComparingTo(BigDecimal.ZERO);
+
+        PositionManager restored = PositionManager.restore(read, new EventJournal(jp));
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow()
+                        .reconciliationDiscrepancy(new BigDecimal("50")))
+                .as("and the restored tracker still reconciles")
+                .isEqualByComparingTo(BigDecimal.ZERO);
     }
 
     // ------------------------------------------------------------------

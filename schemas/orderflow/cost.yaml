@@ -30,7 +30,7 @@ description: >
 
   ROUTING IS BY DEFINITION, NOT BY READING THE TEXT. This datum maps to exactly one kernel entry
   point, PositionTracker.applyFeeInCurrency(amount, currency, eventId): it reduces cash and
-  accumulates cumulativeFees, which is the fees term of the five-term reconciliation identity.
+  accumulates cumulativeFees, which is the fees term of the reconciliation identity.
   That is the definition of Cost, not a property of a particular charge. The alternative entry
   points are not interchangeable with it (applyExternalCashFlow keeps an amount out of PnL
   entirely, and applyBasisAdjustment moves cost basis), and explanation is free text, which cannot

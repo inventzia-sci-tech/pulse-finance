@@ -607,16 +607,62 @@ public final class PositionManager {
                     + "processing exists (D4b): the journal supports replay, but nothing yet "
                     + "marks an event void and rebuilds from the checkpoint without it.");
         }
-        if (a.cashAddend().signum() != 0) {
+        boolean hasCashEffect = a.cashAddend().signum() != 0
+                || a.grossIncomeAmount().signum() != 0
+                || a.withholdingAmount().signum() != 0;
+        boolean hasShareEffect = a.sharePreUnit() != a.shareAftUnit() || a.shareAddend() != 0;
+
+        if (hasCashEffect && hasShareEffect) {
             return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
-                    "a cash effect of " + a.cashAddend().toPlainString() + " needs a booking "
-                    + "policy that is not settled. A cash dividend is income, and the five-term "
-                    + "identity has terms for trading profit, fees, external cash flow and basis "
-                    + "adjustment but none for income: booking it as an external cash flow keeps "
-                    + "the identity whole while excluding it from performance, which understates "
-                    + "total return, and booking it as realised PnL includes it while calling it "
-                    + "trading profit, which it is not. Held rather than guessed. Explanation "
-                    + "given: " + a.explanation());
+                    "this action has both a cash and a share effect, which v1 does not support. "
+                    + "Booking it would have to be one indivisible operation over both, and the "
+                    + "kernel has one for each separately: splitting it into two bookings could "
+                    + "leave the books half-posted if the second were refused. Held rather than "
+                    + "half-applied. Explanation given: " + a.explanation());
+        }
+        if (hasCashEffect) {
+            if (a.withholdingAmount().signum() < 0) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "withholding of " + a.withholdingAmount().toPlainString() + " is negative. "
+                        + "A positive value is tax deducted at source; a refund or reclaim is a "
+                        + "different event whose signed semantics are deliberately undefined in "
+                        + "v1. Explanation given: " + a.explanation());
+            }
+            BigDecimal expectedNet = a.grossIncomeAmount().subtract(a.withholdingAmount());
+            if (expectedNet.compareTo(a.cashAddend()) != 0) {
+                // Three amounts that can disagree are three chances for the books to be wrong in
+                // a way nothing detects afterwards, so the redundancy is checked.
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "the amounts disagree: cashAddend " + a.cashAddend().toPlainString()
+                        + " is not grossIncomeAmount " + a.grossIncomeAmount().toPlainString()
+                        + " minus withholdingAmount " + a.withholdingAmount().toPlainString()
+                        + ", which is " + expectedNet.toPlainString()
+                        + ". Only the publisher can say which is right.");
+            }
+
+            Optional<InstrumentSpec> cashSpec = catalog.specFor(a.instrumentId());
+            if (cashSpec.isEmpty()) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "no description published for instrument '" + a.instrumentId()
+                        + "', so the distribution cannot be checked against its settlement "
+                        + "currency");
+            }
+            AccountingIdentity cashIdentity = identityOf(a.strategyId(), a.portfolioId(),
+                                                         a.instrumentId());
+            if (trackers.get(cashIdentity) == null) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "no position is held in '" + a.instrumentId() + "', so there is nothing "
+                        + "for this distribution to be paid on. Held rather than ignored: a fill "
+                        + "executed before the record date can still arrive.");
+            }
+            Optional<IngestionResult> cashDrift =
+                    checkSpecAgreement(h, a, cashIdentity, cashSpec.get());
+            if (cashDrift.isPresent()) return cashDrift.get();
+
+            PositionTracker cashTracker = trackerFor(cashIdentity, cashSpec.get());
+            return book(h, a, cashIdentity, PositionUpdate.CORPORATE_ACTION,
+                        () -> cashTracker.applyCashDistribution(
+                                a.grossIncomeAmount(), a.withholdingAmount(), a.eventId()));
         }
         if (a.shareAddend() != 0) {
             return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),

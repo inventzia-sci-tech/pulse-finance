@@ -125,12 +125,14 @@ public final class PositionTracker {
     private BigDecimal cash;
     private BigDecimal grossRealizedPnl;
     private BigDecimal cumulativeFees;
+    private BigDecimal cumulativeIncome = BigDecimal.ZERO;
+    private BigDecimal cumulativeWithholding = BigDecimal.ZERO;
     private BigDecimal cumulativeExternalCashFlow;
 
     /**
      * Cost basis moved out of this position by a corporate action, cumulatively (D3).
      *
-     * <p>The fifth term. A spin-off transfers basis to another instrument: the notional falls with
+     * <p>The basis-adjustment term. A spin-off transfers basis to another instrument: the notional falls with
      * no cash, no trade and no fee, so unrealized PnL rises by the transferred amount while
      * nothing was earned. Without this term the residual would be exactly that amount.
      *
@@ -159,6 +161,7 @@ public final class PositionTracker {
                             BigDecimal openingUnrealizedPnl, BigDecimal signedPosition,
                             BigDecimal signedNotional, BigDecimal cash,
                             BigDecimal grossRealizedPnl, BigDecimal cumulativeFees,
+                            BigDecimal cumulativeIncome, BigDecimal cumulativeWithholding,
                             BigDecimal cumulativeExternalCashFlow,
                             BigDecimal cumulativeAdjustment,
                             Set<String> appliedEventIds) {
@@ -170,6 +173,8 @@ public final class PositionTracker {
         this.cash = cash;
         this.grossRealizedPnl = grossRealizedPnl;
         this.cumulativeFees = cumulativeFees;
+        this.cumulativeIncome = cumulativeIncome;
+        this.cumulativeWithholding = cumulativeWithholding;
         this.cumulativeExternalCashFlow = cumulativeExternalCashFlow;
         this.cumulativeAdjustment = cumulativeAdjustment;
         this.appliedEventIds = new LinkedHashSet<>(appliedEventIds);
@@ -187,7 +192,7 @@ public final class PositionTracker {
         return new PositionTracker(Objects.requireNonNull(instrument, "instrument"),
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                BigDecimal.ZERO, Set.of());
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
     }
 
     /**
@@ -220,7 +225,7 @@ public final class PositionTracker {
             return new PositionTracker(instrument, openingCash, BigDecimal.ZERO,
                     BigDecimal.ZERO, BigDecimal.ZERO, openingCash,
                     BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                    Set.of());
+                    BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
         }
         Objects.requireNonNull(openingVwap, "openingVwap");
         Objects.requireNonNull(openingMark, "openingMark");
@@ -231,7 +236,7 @@ public final class PositionTracker {
                 .multiply(mult);
         return new PositionTracker(instrument, baseline, openingUnrealized, openingPosition,
                 notional, openingCash, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                BigDecimal.ZERO, Set.of());
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Set.of());
     }
 
     /**
@@ -248,14 +253,16 @@ public final class PositionTracker {
         requirePublishable(s.signedPosition(), "snapshot.signedPosition");
         return new PositionTracker(s.instrument(), s.openingEquity(), s.openingUnrealizedPnl(),
                 s.signedPosition(), s.signedNotional(), s.cash(), s.grossRealizedPnl(),
-                s.cumulativeFees(), s.cumulativeExternalCashFlow(), s.cumulativeAdjustment(),
+                s.cumulativeFees(), s.cumulativeIncome(), s.cumulativeWithholding(),
+                s.cumulativeExternalCashFlow(), s.cumulativeAdjustment(),
                 s.appliedEventIds());
     }
 
     /** This tracker's complete state, for persistence or a later {@link #restore}. */
     public PositionSnapshot snapshot() {
         return new PositionSnapshot(cash, signedPosition, signedNotional, grossRealizedPnl,
-                cumulativeFees, cumulativeExternalCashFlow, cumulativeAdjustment, openingEquity,
+                cumulativeFees, cumulativeIncome, cumulativeWithholding,
+                cumulativeExternalCashFlow, cumulativeAdjustment, openingEquity,
                 openingUnrealizedPnl, instrument, appliedEventIds);
     }
 
@@ -464,6 +471,63 @@ public final class PositionTracker {
     }
 
     /**
+     * Book a paid cash distribution: income, the tax withheld from it, and the net cash, as one
+     * indivisible operation (D3).
+     *
+     * <p><b>One operation, not two, and that is a correctness requirement rather than tidiness.</b>
+     * A dividend is one business event with one id. Calling an income entry point and then a
+     * withholding one would mean the shared applied-id set suppresses the second call, booking the
+     * gross and silently dropping the tax; and even with separate ids, a refusal between the two
+     * would leave the books half-posted. So everything is validated first, then cash and both
+     * accumulators move together, and the id is recorded last.
+     *
+     * <p><b>Payment basis.</b> This is a distribution that has been paid, not declared and not
+     * accrued. Recognising entitlement would need a receivable, and the only assets this class
+     * knows are cash and the position: a receivable has to enter {@code equity()} or net PnL is
+     * wrong between record date and payment, which is a further term and a separate change.
+     * Payables on a short that owes but has not yet paid are the same missing item.
+     *
+     * <p><b>Nothing is derived from the position held.</b> Both amounts come from the source.
+     * Entitlement is fixed at the record date and the position now may differ from the position
+     * then, so computing a dividend from current holdings would be wrong exactly when it mattered.
+     *
+     * @param grossIncome  income before tax, <b>signed</b>: negative when a short position is
+     *                     debited. Zero is permitted, for a distribution that is pure withholding
+     * @param withholding  tax withheld, as a positive deduction, or zero. Negative is refused: a
+     *                     reclaim or refund is a different event whose signed semantics are not
+     *                     defined, and the accumulator is kept so that remains addable later
+     * @return {@code true} if applied, {@code false} if {@code eventId} was already seen
+     * @throws IllegalArgumentException if withholding is negative, or if either amount is null
+     */
+    public boolean applyCashDistribution(BigDecimal grossIncome, BigDecimal withholding,
+                                         String eventId) {
+        Objects.requireNonNull(grossIncome, "grossIncome");
+        Objects.requireNonNull(withholding, "withholding");
+        requireEventId(eventId, "cash distribution");
+        if (withholding.signum() < 0) {
+            throw new IllegalArgumentException(
+                    "withholding must not be negative: " + withholding.toPlainString()
+                    + ". A positive value is tax deducted at source; a reclaim or refund is a "
+                    + "different event whose signed semantics are deliberately undefined in v1, "
+                    + "and cumulativeWithholding is kept separate so one can be added later.");
+        }
+        if (appliedEventIds.contains(eventId)) {
+            return false;
+        }
+
+        // Validation is complete, so the three movements below cannot be interrupted part-way.
+        BigDecimal netCash = grossIncome.subtract(withholding);
+
+        // ---- commit ----
+        cash = cash.add(netCash);
+        cumulativeIncome = cumulativeIncome.add(grossIncome);
+        cumulativeWithholding = cumulativeWithholding.add(withholding);
+        appliedEventIds.add(eventId);
+        assertReconciled("applyCashDistribution");
+        return true;
+    }
+
+    /**
      * Scale the position by a whole-unit ratio, preserving the cost basis: a split (D3).
      *
      * <p>{@code aftUnit} shares replace every {@code preUnit} held, so a two-for-one split is
@@ -611,6 +675,29 @@ public final class PositionTracker {
 
     public BigDecimal cumulativeFees() { return cumulativeFees; }
 
+    /**
+     * Income earned on the holding, cumulatively and <em>gross</em> of withholding (D3).
+     *
+     * <p>A term of its own because a dividend is neither trading profit nor a contribution. Before
+     * it existed the choice was to book one as an external cash flow, which keeps the identity
+     * whole while excluding it from performance and so understates total return, or as realised
+     * PnL, which includes it while calling it trading profit.
+     *
+     * <p><b>Signed.</b> A short position pays the distribution, so income can be negative, and the
+     * sign carries the direction. That is a deliberate departure from {@link #cumulativeFees},
+     * whose inputs must be positive: conflating the two is what made a rebate unbookable.
+     */
+    public BigDecimal cumulativeIncome() { return cumulativeIncome; }
+
+    /**
+     * Tax withheld at source on income, cumulatively, as a positive deduction (D3).
+     *
+     * <p>Separate from {@link #cumulativeFees} deliberately, though both subtract. A reclaim needs
+     * tax distinguishable from commission, and folding them together would be arithmetically
+     * right and destroy the only thing the distinction is for.
+     */
+    public BigDecimal cumulativeWithholding() { return cumulativeWithholding; }
+
     public BigDecimal cumulativeExternalCashFlow() { return cumulativeExternalCashFlow; }
 
     /**
@@ -757,13 +844,15 @@ public final class PositionTracker {
     public BigDecimal reconciliationDiscrepancy(BigDecimal mark) {
         BigDecimal fromComponents = grossRealizedPnl
                 .add(unrealizedPnlThisPeriod(mark))
+                .add(cumulativeIncome)
+                .subtract(cumulativeWithholding)
                 .subtract(cumulativeFees)
                 .subtract(cumulativeAdjustment);
         return netPnl(mark).subtract(fromComponents);
     }
 
     /**
-     * Fail immediately if the five-term identity no longer holds (D3).
+     * Fail immediately if the reconciliation identity no longer holds (D3).
      *
      * <p>Called after every mutation, so the operation that broke the books is named rather than
      * the discrepancy being discovered at the next report, by which time the cause is gone. A
