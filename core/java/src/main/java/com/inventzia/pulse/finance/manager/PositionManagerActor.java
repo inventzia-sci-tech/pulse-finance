@@ -212,29 +212,48 @@ public class PositionManagerActor extends AbstractActor {
      * id is on the result's own update rather than in hand here.
      */
     private void announce(IngestionResult released) {
-        if (released.update() == null) {
-            return;
+        if (released.update() != null) {
+            publishUpdate(released.update());
         }
-        PositionUpdate u = released.update();
-        boolean reached = publishPosition(u.identity(), u.eventTime(), u.positionPoint(),
-                                          u.eventId());
-        publishState(u.identity(), u.positionPoint(), u.eventTime());
+    }
+
+    /**
+     * Publish one update from the state it captured, not from the tracker's current state.
+     *
+     * <p>The distinction is the whole point of the update carrying a snapshot. Two held purchases
+     * released together each announce what the position was when they applied; reading the live
+     * tracker made both report the final figure.
+     *
+     * @return whether the compact view reached the bus
+     */
+    private boolean publishUpdate(PositionUpdate u) {
+        // Rebuilt from the captured snapshot, so the arithmetic stays the kernel's.
+        PositionTracker asApplied = PositionTracker.restore(u.snapshot());
+        boolean reached = true;
+        if (positionTopic != null) {
+            reached = attempt(u.eventId(), new Position(
+                    u.identity().key(), u.identity().strategyId(), u.identity().portfolioId(),
+                    u.identity().instrumentId(), u.eventTime(),
+                    asApplied.signedPosition().longValueExact(),
+                    asApplied.vwap().orElse(BigDecimal.ZERO), u.positionPoint()));
+        } else {
+            reached = false;
+        }
+        if (stateTopic != null) {
+            attemptState(PositionStates.of(u.identity(), asApplied, u.mark(), u.positionPoint(),
+                                           u.eventTime()));
+        }
         if (reached) {
             manager.markPublished(u.eventId());
         }
+        return reached;
     }
 
     private IngestionResult publishIfApplied(String eventId, IngestionResult r) {
         if (r.update() != null) {
-            boolean reached = publishPosition(r.update().identity(), r.update().eventTime(),
-                                              r.update().positionPoint(), eventId);
-            publishState(r.update().identity(), r.update().positionPoint(),
-                         r.update().eventTime());
-            if (reached) {
-                // Published is a state, not a tally: an event left BOOKED is one some subscriber
-                // never heard about, and that has to be answerable afterwards.
-                manager.markPublished(eventId);
-            }
+            // Published is a state, not a tally: an event left BOOKED is one some subscriber never
+            // heard about, and that has to be answerable afterwards. publishUpdate marks it.
+            publishUpdate(r.update());
         }
         return r;
     }
@@ -299,6 +318,13 @@ public class PositionManagerActor extends AbstractActor {
      * is an int64, which the kernel guarantees by refusing any trade that would overflow it before
      * committing, and an absent VWAP publishes as zero, with {@code signedPosition} being how a
      * reader tells "flat" from "acquired at zero".
+     */
+    /**
+     * Publish the instrument's <em>current</em> position, for an occasion that is not a booking.
+     *
+     * <p>A new mark is the case: nothing was applied, so there is no captured state to report and
+     * the live tracker is exactly what is wanted. Bookings go through {@link #publishUpdate},
+     * which reports what it captured.
      */
     private boolean publishPosition(AccountingIdentity identity, long eventTime,
                                     String positionPoint, String eventId) {
@@ -411,11 +437,7 @@ public class PositionManagerActor extends AbstractActor {
             }
         }
         for (PositionUpdate u : manager.unannouncedUpdates()) {
-            boolean reached = publishPosition(u.identity(), u.eventTime(), u.positionPoint(),
-                                              u.eventId());
-            publishState(u.identity(), u.positionPoint(), u.eventTime());
-            if (reached) {
-                manager.markPublished(u.eventId());
+            if (publishUpdate(u)) {
                 published++;
             }
         }

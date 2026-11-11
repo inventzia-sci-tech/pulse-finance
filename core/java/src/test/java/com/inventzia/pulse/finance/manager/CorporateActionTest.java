@@ -64,9 +64,11 @@ class CorporateActionTest {
     private static CorpAction distribution(String eventId, long pre, long aft, long shareAddend,
                                            String gross, String withholding, String net,
                                            String supersedes, String explanation) {
+        boolean cash = !net.equals("0") || !gross.equals("0") || !withholding.equals("0");
         return new CorpAction(EQ.key(), 1_200L, eventId, "CA-1", supersedes, "ACME",
                               "alpha", "book1", "ibkr", explanation,
                               pre, aft, shareAddend, new BigDecimal(net),
+                              cash ? "USD" : null,
                               new BigDecimal(gross), new BigDecimal(withholding));
     }
 
@@ -265,6 +267,109 @@ class CorporateActionTest {
         assertThat(m.accept(split("ca-1", 2, 3)).kind())
                 .isEqualTo(IngestionResult.Kind.QUARANTINED);
         assertThat(m.markFor("ACME")).as("untouched").isPresent();
+    }
+
+    @Test
+    void aForeignCurrencyDistributionIsHeldRatherThanConverted() {
+        // Without a payment currency on the message this rule was unenforceable: the manager could
+        // read the instrument's settlement currency and had nothing to compare it with.
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction inEur = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                          "alpha", "book1", "ibkr", "dividend in EUR",
+                                          1L, 1L, 0L, new BigDecimal("100"), "EUR",
+                                          new BigDecimal("100"), BigDecimal.ZERO);
+
+        IngestionResult r = m.accept(inEur);
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("paid in EUR").contains("settles in USD")
+                .contains("ADR");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aCashEffectWithNoPaymentCurrencyIsHeld() {
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction noCurrency = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                               "alpha", "book1", "ibkr", "dividend",
+                                               1L, 1L, 0L, new BigDecimal("100"), null,
+                                               new BigDecimal("100"), BigDecimal.ZERO);
+
+        assertThat(m.accept(noCurrency).detail())
+                .contains("no paymentCurrency")
+                .contains("assume a denomination the message never stated");
+    }
+
+    @Test
+    void aSplitNeedsNoPaymentCurrencyBecauseItMovesNoMoney() {
+        PositionManager m = managerWithPosition(100, "10");
+        assertThat(m.accept(split("ca-1", 1, 2)).wasApplied())
+                .as("forcing a currency onto a split would be inventing a fact")
+                .isTrue();
+    }
+
+    @Test
+    void anOldPayloadWithoutTheAmountFieldsIsTreatedAsZero() {
+        // Both amount fields postdate the first version of this type, so a payload written before
+        // them has neither, and zero is the true value there. That is what lets an old split
+        // record replay rather than read as corruption.
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction oldFormat = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                              "alpha", "book1", "ibkr", "2-for-1 split",
+                                              1L, 2L, 0L, BigDecimal.ZERO, null, null, null);
+
+        assertThat(m.accept(oldFormat).wasApplied()).isTrue();
+        assertThat(m.trackerFor(EQ).orElseThrow().signedPosition())
+                .isEqualByComparingTo(new BigDecimal("200"));
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void anOldPayloadStillCannotSmuggleAnUnexplainedNetAmount() {
+        // Absence meaning zero must not become a hole: a non-zero net with absent gross and
+        // withholding fails the equality check rather than booking cash from nowhere.
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction suspicious = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                               "alpha", "book1", "ibkr", "cash from nowhere",
+                                               1L, 1L, 0L, new BigDecimal("500"), "USD",
+                                               null, null);
+
+        assertThat(m.accept(suspicious).kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aPreSplitQuoteCannotReinstateTheOldValuationAfterASplit() {
+        // Withdrawing the mark took the markTime with it, and the staleness rule reads that, so
+        // replaying the exact pre-split quote was accepted and reinstated the pre-split price.
+        PositionManager m = managerWithPosition(100, "10");
+        var preSplit = new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_150L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
+                null, null, null);
+        m.accept(preSplit);
+        m.accept(split("ca-1", 1, 2));
+        assertThat(m.markFor("ACME")).isEmpty();
+
+        MarkResult r = m.accept(preSplit);
+        assertThat(r.kind()).isEqualTo(MarkResult.Kind.REJECTED);
+        assertThat(r.detail()).contains("changed this instrument's units")
+                .contains("proxy for post-split pricing");
+        assertThat(m.markFor("ACME")).as("not reinstated").isEmpty();
+        assertThat(m.valuationFloorFor("ACME")).contains(1_200L);
+    }
+
+    @Test
+    void aPostSplitQuoteIsEligibleAgain() {
+        PositionManager m = managerWithPosition(100, "10");
+        m.accept(split("ca-1", 1, 2));
+
+        var postSplit = new com.inventzia.pulse.finance.schemas.marketdata.Quote(
+                "ACME", 1_300L, "feed", "USD", new BigDecimal("5"), new BigDecimal("5"),
+                null, null, null);
+        assertThat(m.accept(postSplit).wasAccepted()).isTrue();
+        assertThat(m.markFor("ACME").orElseThrow().price()).isEqualByComparingTo(new BigDecimal("5"));
     }
 
     // ------------------------------------------------------------------

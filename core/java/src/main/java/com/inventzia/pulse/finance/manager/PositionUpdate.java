@@ -12,6 +12,7 @@
 package com.inventzia.pulse.finance.manager;
 
 import com.inventzia.pulse.finance.position.AccountingIdentity;
+import com.inventzia.pulse.finance.position.PositionSnapshot;
 
 import java.util.Objects;
 
@@ -24,9 +25,17 @@ import java.util.Objects;
  * nothing, and because the booking had succeeded a later redelivery was correctly a duplicate and
  * republished nothing either: a quarantine release was permanently invisible to subscribers.
  *
- * <p>It names the position and the occasion, not the numbers. The figures are read from the
- * tracker at publication time by whoever holds the topic, because the manager deliberately knows
- * nothing about {@code Position} or about buses.
+ * <p><b>It carries the numbers, captured at its own application boundary.</b> It used to name only
+ * the position and the occasion, leaving the figures to be read from the tracker at publication
+ * time, and that is wrong whenever publication is deferred: two held purchases of 10 and 7
+ * released together both read the final tracker and announced 17 and 17 instead of 10 and 17.
+ * Adopting bookings that replay performed had the same defect. Intermediate states cannot be
+ * reconstructed from a final one, so they are captured when they occur.
+ *
+ * <p>The capture is a {@link PositionSnapshot}, which already exists and is already immutable, plus
+ * the {@link Mark} in force at that moment. Publication rebuilds a tracker from the snapshot and
+ * projects from that, so the arithmetic stays the kernel's rather than being restated where it
+ * could drift.
  *
  * @param eventId       the event that moved it. Carried so a release, which the manager applies
  *                      while handling an instrument rather than when the publisher offered it, can
@@ -34,9 +43,11 @@ import java.util.Objects;
  * @param identity      whose position moved
  * @param eventTime     the business time of the event that moved it, never a clock reading
  * @param positionPoint why this position point exists, in the original PositionPoint vocabulary
+ * @param snapshot      the accounting state immediately after this event was applied
+ * @param mark          the mark in force at that moment, or {@code null} when unvalued
  */
 public record PositionUpdate(String eventId, AccountingIdentity identity, long eventTime,
-                             String positionPoint) {
+                             String positionPoint, PositionSnapshot snapshot, Mark mark) {
 
     /** A fill moved the position. The original's code for a trade-driven point. */
     public static final String TRADE = "ID_TRD";
@@ -51,5 +62,6 @@ public record PositionUpdate(String eventId, AccountingIdentity identity, long e
         Objects.requireNonNull(eventId, "eventId");
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(positionPoint, "positionPoint");
+        Objects.requireNonNull(snapshot, "snapshot");
     }
 }

@@ -66,9 +66,12 @@ description: >
   today. Carrying the transfer and the instruments it moves basis between is the better eventual
   shape and the larger job.
 
-  Also out of scope and named so the absence is a decision: voluntary actions and elections,
-  withholding tax (the old A_CorpAction carried getTaxPercent and isVulontary), and fractional-share
-  remainders, which real venues settle in cash and which the kernel refuses rather than truncates.
+  Withholding tax IS in scope and is implemented: it has a term of its own in the reconciliation
+  identity, kept separate from fees because a reclaim needs tax distinguishable from commission.
+  What remains out of scope, named so each absence is a decision: voluntary actions and elections
+  (the old A_CorpAction carried isVulontary), standalone tax refunds and reclaims, whose signed
+  semantics are deliberately undefined in v1, and fractional-share remainders, which real venues
+  settle in cash and which the kernel refuses rather than truncates.
 type: object
 x-version: 1
 
@@ -190,6 +193,20 @@ properties:
       understates total return on a dividend-paying holding, and booking it as realised PnL would
       include it while calling it trading profit.
 
+  paymentCurrency:
+    type: string
+    description: >
+      The currency all three cash amounts are denominated in, as a three-letter ISO 4217 code.
+
+      Required whenever this action has a cash effect, and absent when it has none: a split moves
+      no money, so it has no denomination, and forcing one would be inventing a fact.
+
+      Validated against the instrument's settlement currency before anything is booked. A
+      distribution paid in another currency, which is ordinary for an ADR, needs an FX rate and a
+      conversion policy that does not exist, so it is held rather than converted at a guessed rate.
+      Without this field that rule was unenforceable: the manager could read the instrument's
+      currency and had nothing to compare it with.
+
   grossIncomeAmount:
     type: number
     format: decimal
@@ -218,6 +235,13 @@ properties:
       deliberately undefined in v1; the separate accumulator is what keeps one addable later
       without a further change to the identity.
 
+      Absent means zero, as does an absent grossIncomeAmount. Both fields postdate the first
+      version of this type, so a payload written before them has neither, and zero is the true
+      value in such a message: the terms it predates could not have been non-zero. That is the same
+      argument the snapshot accumulators use, and it is what lets an old split record replay
+      instead of reading as corruption. A new distribution that omits them is still caught, because
+      the three amounts must agree and zero minus zero is not a non-zero net.
+
 required:
   - accountingKey
   - eventTime
@@ -232,7 +256,5 @@ required:
   - shareAftUnit
   - shareAddend
   - cashAddend
-  - grossIncomeAmount
-  - withholdingAmount
 
 additionalProperties: false

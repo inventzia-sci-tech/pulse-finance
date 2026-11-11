@@ -191,7 +191,8 @@ class RecoveryEquivalenceTest {
         seed.attachJournal(reader);
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
-                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
+                java.util.Map.of(), List.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
@@ -225,7 +226,8 @@ class RecoveryEquivalenceTest {
         EventJournal reader = new EventJournal(jp);
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
-                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
+                java.util.Map.of(), List.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot()).isEqualTo(expected);
@@ -299,7 +301,8 @@ class RecoveryEquivalenceTest {
         EventJournal reader = new EventJournal(jp);
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
-                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
+                java.util.Map.of(), List.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
@@ -348,9 +351,7 @@ class RecoveryEquivalenceTest {
         // A checkpoint whose boundary deliberately predates the fill, as a crash between the
         // journal append and the checkpoint write would leave it.
         ManagerCheckpoint c = m.checkpoint();
-        ManagerCheckpoint rewound = new ManagerCheckpoint(
-                c.version(), c.journalId(), 0L, c.accounting(), c.ledger(), c.incidents(),
-                c.instruments(), c.marks(), c.pending());
+        ManagerCheckpoint rewound = c.withJournalPosition(0L);
         Path file = dir.resolve("manager.json");
         rewound.writeTo(file);
 
@@ -427,7 +428,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "2-for-1 split", 1L, 2L, 0L, BigDecimal.ZERO,
-                BigDecimal.ZERO, BigDecimal.ZERO));
+                null, BigDecimal.ZERO, BigDecimal.ZERO));
         assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("20"));
 
@@ -435,9 +436,7 @@ class RecoveryEquivalenceTest {
         // checkpointing would leave it: replay re-offers the action.
         ManagerCheckpoint c = m.checkpoint();
         Path file = dir.resolve("manager.json");
-        new ManagerCheckpoint(c.version(), c.journalId(), 0L, c.accounting(), c.ledger(),
-                              c.incidents(), c.instruments(), c.marks(), c.pending())
-                .writeTo(file);
+        c.withJournalPosition(0L).writeTo(file);
 
         PositionManager restored = PositionManager.restore(
                 ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("split.jsonl")));
@@ -462,7 +461,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "dividend", 1L, 1L, 0L, new BigDecimal("850"),
-                new BigDecimal("1000"), new BigDecimal("150")));
+                "USD", new BigDecimal("1000"), new BigDecimal("150")));
 
         PositionSnapshot expected = m.trackerFor(CL_ALPHA).orElseThrow().snapshot();
         assertThat(expected.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
@@ -471,9 +470,7 @@ class RecoveryEquivalenceTest {
         // A boundary before the distribution, so replay re-offers it.
         ManagerCheckpoint c = m.checkpoint();
         Path file = dir.resolve("manager.json");
-        new ManagerCheckpoint(c.version(), c.journalId(), 0L, c.accounting(), c.ledger(),
-                              c.incidents(), c.instruments(), c.marks(), c.pending())
-                .writeTo(file);
+        c.withJournalPosition(0L).writeTo(file);
 
         PositionManager restored = PositionManager.restore(
                 ManagerCheckpoint.readFrom(file), new EventJournal(jp));
@@ -496,7 +493,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "dividend", 1L, 1L, 0L, new BigDecimal("850"),
-                new BigDecimal("1000"), new BigDecimal("150")));
+                "USD", new BigDecimal("1000"), new BigDecimal("150")));
 
         Path file = dir.resolve("manager.json");
         m.checkpoint().writeTo(file);
@@ -538,6 +535,96 @@ class RecoveryEquivalenceTest {
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow()
                         .reconciliationDiscrepancy(new BigDecimal("50")))
                 .as("and the restored tracker still reconciles")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aValuationFloorSurvivesARestart(@TempDir Path dir) {
+        // Checkpointed for the same reason it exists: a restart must not accept a quote the run
+        // before it had ruled out, and the floor outlives the mark it replaced.
+        Path jp = dir.resolve("floor.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 100, "50", 1_100L));
+        m.accept(new Quote("CL", 1_150L, "feed", "USD", new BigDecimal("50"),
+                           new BigDecimal("50"), null, null, null));
+        m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
+                CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
+                "2-for-1", 1L, 2L, 0L, BigDecimal.ZERO, null, BigDecimal.ZERO, BigDecimal.ZERO));
+        assertThat(m.valuationFloorFor("CL")).contains(1_200L);
+
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.valuationFloorFor("CL")).contains(1_200L);
+        MarkResult r = restored.accept(new Quote("CL", 1_150L, "feed", "USD",
+                                                 new BigDecimal("50"), new BigDecimal("50"),
+                                                 null, null, null));
+        assertThat(r.kind()).as("the pre-split quote is still ineligible after a restart")
+                .isEqualTo(MarkResult.Kind.REJECTED);
+        assertThat(restored.markFor("CL")).isEmpty();
+    }
+
+    @Test
+    void unannouncedUpdatesSurviveARestartWithTheirOwnHistoricalState(@TempDir Path dir) {
+        // Two bookings nobody published, checkpointed and restored. Each must still report what
+        // it was applied against: reconstructing from the restored tracker gives the final figure
+        // twice, which is the defect the capture exists to prevent.
+        Path jp = dir.resolve("owed.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(fill(CL_ALPHA, "ev-2", "BUY", 7, "50", 1_150L));
+        assertThat(m.unannouncedUpdates()).hasSize(2);
+
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.unannouncedUpdates()).hasSize(2);
+        assertThat(restored.unannouncedUpdates())
+                .extracting(u -> u.snapshot().signedPosition())
+                .as("10 then 17, each as it was")
+                .containsExactly(new BigDecimal("10"), new BigDecimal("17"));
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-1", "ev-2");
+    }
+
+    @Test
+    void anOldFormatCorpActionPayloadReplaysInsteadOfReadingAsCorruption(@TempDir Path dir)
+            throws Exception {
+        // A journal written before the income and withholding fields existed. Opening it used to
+        // fail reporting corruption, which is wrong: the record is complete and decodable once
+        // absent amounts mean zero.
+        Path jp = dir.resolve("oldfmt.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 100, "50", 1_100L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        m.journal().orElseThrow().close();
+
+        String oldRecord = "{\"typeId\":\"com.inventzia.pulse.finance.schemas.orderflow.CorpAction\","
+                + "\"typeVersion\":1,\"payload\":{\"accountingKey\":\"" + CL_ALPHA.key() + "\","
+                + "\"eventTime\":1200,\"eventId\":\"ca-old\",\"corporateActionId\":\"CA-1\","
+                + "\"instrumentId\":\"CL\",\"strategyId\":\"alpha\",\"portfolioId\":\"book1\","
+                + "\"sourceId\":\"ibkr\",\"explanation\":\"2-for-1\",\"sharePreUnit\":1,"
+                + "\"shareAftUnit\":2,\"shareAddend\":0,\"cashAddend\":0}}";
+        Files.writeString(jp, Files.readString(jp) + oldRecord + "\n");
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .as("the old split record replayed")
+                .isEqualByComparingTo(new BigDecimal("200"));
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().cumulativeIncome())
                 .isEqualByComparingTo(BigDecimal.ZERO);
     }
 
@@ -752,7 +839,8 @@ class RecoveryEquivalenceTest {
 
         Path file = dir.resolve("future.json");
         new ManagerCheckpoint(99, c.journalId(), c.journalPosition(), c.accounting(), c.ledger(),
-                              c.incidents(), c.instruments(), c.marks(), c.pending())
+                              c.incidents(), c.instruments(), c.marks(), c.valuationFloors(),
+                              c.unannounced(), c.pending())
                 .writeTo(file);
 
         assertThatThrownBy(() -> ManagerCheckpoint.readFrom(file))

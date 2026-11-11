@@ -453,6 +453,56 @@ class PositionManagerActorTest {
         assertThat(a.states.get(0).unrealizedPnl()).isNull();
     }
 
+    @Test
+    void eachDeferredAnnouncementReportsThePositionAsItWasWhenApplied() {
+        // Measured before the fix: two held purchases of 10 and 7, released together, both read
+        // the final tracker and announced 17 and 17. An intermediate state cannot be
+        // reconstructed from a later one, so each update carries the state it was applied against.
+        Capturing a = new Capturing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 7, "50"));
+        assertThat(a.published).isEmpty();
+
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+
+        assertThat(a.published).extracting(Position::signedPosition)
+                .as("10 then 17, not 17 twice")
+                .containsExactly(10L, 17L);
+        assertThat(a.manager().unannouncedUpdates()).isEmpty();
+    }
+
+    @Test
+    void adoptedBookingsAlsoReportTheirOwnHistoricalPosition() {
+        // The same defect on the adoption path: the manager books while handling the instrument,
+        // and the actor adopts afterwards, so by then the tracker has moved on twice.
+        PositionManager m = new PositionManager();
+        Capturing a = new Capturing(m, POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 7, "50"));
+
+        m.accept(clInstrument());                 // straight to the manager: no publisher saw it
+        assertThat(a.published).isEmpty();
+        assertThat(m.unannouncedUpdates()).hasSize(2);
+
+        assertThat(a.adoptRecoveredPublications()).isEqualTo(2);
+        assertThat(a.published).extracting(Position::signedPosition).containsExactly(10L, 17L);
+    }
+
+    @Test
+    void aDeferredAnnouncementReportsTheVwapAsItWasToo() {
+        // Not only quantity: the captured snapshot carries the cost basis, so the VWAP reported is
+        // the one that held at the time rather than the blended one that followed.
+        Capturing a = new Capturing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 10, "70"));
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+
+        assertThat(a.published).extracting(Position::positionVwap)
+                .as("50 when the first applied, 60 blended after the second")
+                .containsExactly(new BigDecimal("50.000000000000"),
+                                 new BigDecimal("60.000000000000"));
+    }
+
     /** Captures published states, with no position topic so only states are observed. */
     private static final class StateCapturing extends PositionManagerActor {
         final List<PositionState> states = new ArrayList<>();

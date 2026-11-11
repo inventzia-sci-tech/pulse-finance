@@ -85,6 +85,8 @@ public record ManagerCheckpoint(
         List<IncidentRecord> incidents,
         List<String> instruments,
         Map<String, Mark> marks,
+        Map<String, Long> valuationFloors,
+        List<UnannouncedUpdate> unannounced,
         List<PendingPublication> pending) {
 
     /** What this code writes. A file from a future version is refused rather than misread. */
@@ -114,6 +116,19 @@ public record ManagerCheckpoint(
     /** A position point booked but never announced, as tagged JSON. */
     public record PendingPublication(String eventId, String position) {}
 
+    /**
+     * A booking whose position point no subscriber has seen, with the state captured when it was
+     * applied.
+     *
+     * <p>Distinct from {@link PendingPublication}, which is an update a publisher had already
+     * built and failed to send. This is one that was never offered to a publisher at all, which is
+     * what a replay produces. The snapshot is here because an intermediate state cannot be
+     * reconstructed from a later one: without it a deferred announcement reports whatever the
+     * tracker has since become.
+     */
+    public record UnannouncedUpdate(String eventId, String accountingKey, long eventTime,
+                                    String positionPoint, PositionSnapshot snapshot, Mark mark) {}
+
     public ManagerCheckpoint {
         Objects.requireNonNull(journalId, "journalId");
         accounting = accounting == null ? Map.of() : Map.copyOf(accounting);
@@ -121,7 +136,20 @@ public record ManagerCheckpoint(
         incidents = incidents == null ? List.of() : List.copyOf(incidents);
         instruments = instruments == null ? List.of() : List.copyOf(instruments);
         marks = marks == null ? Map.of() : Map.copyOf(marks);
+        valuationFloors = valuationFloors == null ? Map.of() : Map.copyOf(valuationFloors);
+        unannounced = unannounced == null ? List.of() : List.copyOf(unannounced);
         pending = pending == null ? List.of() : List.copyOf(pending);
+    }
+
+    /**
+     * The same capture against a different journal position.
+     *
+     * <p>For moving a boundary without restating everything else, which is how a test reproduces
+     * a crash between a journal append and a checkpoint write.
+     */
+    public ManagerCheckpoint withJournalPosition(long position) {
+        return new ManagerCheckpoint(version, journalId, position, accounting, ledger, incidents,
+                                     instruments, marks, valuationFloors, unannounced, pending);
     }
 
     // ------------------------------------------------------------------

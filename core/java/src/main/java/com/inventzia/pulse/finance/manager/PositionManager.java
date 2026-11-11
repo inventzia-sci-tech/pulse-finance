@@ -91,6 +91,23 @@ public final class PositionManager {
      */
     private final Map<String, Mark> marks = new LinkedHashMap<>();
 
+    /**
+     * The time before which a quote is not eligible to mark an instrument, per instrument.
+     *
+     * <p>Set when a split invalidates the mark. Withdrawing the mark alone was not enough: it took
+     * the {@code markTime} with it, and the staleness rule reads that, so replaying the exact
+     * pre-split quote was accepted and reinstated the pre-split price. The floor outlives the mark
+     * precisely so that rule survives the mark's absence, and it is checkpointed for the same
+     * reason: a restart must not accept a quote the run before it had ruled out.
+     *
+     * <p><b>What this rule actually is.</b> Temporal eligibility, which is a proxy for "quoted in
+     * post-split units" and not proof of it. A quote timestamped after the split is assumed to be
+     * in the new units because that is all a timestamp can support. Proof would need the quote to
+     * name the corporate action it follows, or to carry a units epoch the instrument also
+     * publishes, and neither exists; the proxy is stated here rather than left to be inferred.
+     */
+    private final Map<String, Long> valuationFloor = new LinkedHashMap<>();
+
     /** Instrument descriptions as published, kept for provenance in the checkpoint. */
     private final Map<String, Instrument> instrumentsInForce = new LinkedHashMap<>();
 
@@ -105,6 +122,15 @@ public final class PositionManager {
      * and did not survive a restart, which is the half of the guarantee that matters.
      */
     private final List<Map.Entry<String, Datum>> recoveredPending = new java.util.ArrayList<>();
+
+    /**
+     * Updates booked but not yet announced, each holding the state captured when it was applied.
+     *
+     * <p>Kept so that a deferred publication reports what happened rather than what the tracker
+     * has since become, and so that bookings a replay performed are still owed to subscribers.
+     * Entries leave on {@link #markPublished}.
+     */
+    private final Map<String, PositionUpdate> unannounced = new LinkedHashMap<>();
 
     /**
      * The one record of what happened to every received event: held, booked, published.
@@ -286,9 +312,17 @@ public final class PositionManager {
                     e.getKey(), ManagerCheckpoint.encode(e.getValue())));
         }
 
+        List<ManagerCheckpoint.UnannouncedUpdate> unannouncedRecords = new java.util.ArrayList<>();
+        for (PositionUpdate u : unannounced.values()) {
+            unannouncedRecords.add(new ManagerCheckpoint.UnannouncedUpdate(
+                    u.eventId(), u.identity().key(), u.eventTime(), u.positionPoint(),
+                    u.snapshot(), u.mark()));
+        }
+
         return new ManagerCheckpoint(ManagerCheckpoint.CURRENT_VERSION, journal.journalId(),
                                      boundary, accounting, ledgerRecords, incidentRecords,
                                      instrumentRecords, new LinkedHashMap<>(marks),
+                                     new LinkedHashMap<>(valuationFloor), unannouncedRecords,
                                      pendingRecords);
     }
 
@@ -326,6 +360,11 @@ public final class PositionManager {
         for (Map.Entry<String, Mark> e : checkpoint.marks().entrySet()) {
             m.marks.put(e.getKey(), e.getValue());
         }
+        // The floor before the trackers, so a quote replayed after the boundary is judged against
+        // it rather than slipping in while the map is still empty.
+        for (Map.Entry<String, Long> e : checkpoint.valuationFloors().entrySet()) {
+            m.valuationFloor.put(e.getKey(), e.getValue());
+        }
         for (Map.Entry<String, PositionSnapshot> e : checkpoint.accounting().entrySet()) {
             m.trackers.put(AccountingIdentity.parse(e.getKey()),
                            PositionTracker.restore(e.getValue()));
@@ -347,6 +386,11 @@ public final class PositionManager {
             m.quarantine.recordIncident(r.claimedEventId(), r.typeId(), r.sourceId(),
                                         r.eventTime(), r.reason(),
                                         ManagerCheckpoint.decode(r.payload()));
+        }
+        for (ManagerCheckpoint.UnannouncedUpdate u : checkpoint.unannounced()) {
+            m.unannounced.put(u.eventId(), new PositionUpdate(
+                    u.eventId(), AccountingIdentity.parse(u.accountingKey()), u.eventTime(),
+                    u.positionPoint(), u.snapshot(), u.mark()));
         }
         for (ManagerCheckpoint.PendingPublication pp : checkpoint.pending()) {
             m.recoveredPending.add(Map.entry(pp.eventId(),
@@ -411,6 +455,15 @@ public final class PositionManager {
                     + "which is worse than reporting no valuation");
         }
 
+        Long floor = valuationFloor.get(q.instrumentId());
+        if (floor != null && q.quoteTime() <= floor) {
+            return MarkResult.rejected(
+                    "a corporate action at " + floor + " changed this instrument's units, so a "
+                    + "quote at " + q.quoteTime() + " is not eligible to mark it: its price is in "
+                    + "the old units. Temporal eligibility is a proxy for post-split pricing, not "
+                    + "proof of it, and it is the strongest rule a timestamp supports.");
+        }
+
         Mark held = marks.get(q.instrumentId());
         if (held != null && q.quoteTime() <= held.markTime()) {
             // Out-of-order quotes are ordinary. An older observation must not displace a newer
@@ -431,6 +484,15 @@ public final class PositionManager {
             journal.append(q);
         }
         return MarkResult.accepted();
+    }
+
+    /**
+     * The time before which quotes are ineligible for an instrument, if a corporate action has
+     * set one.
+     */
+    public Optional<Long> valuationFloorFor(String instrumentId) {
+        return Optional.ofNullable(
+                valuationFloor.get(Objects.requireNonNull(instrumentId, "instrumentId")));
     }
 
     /** The mark in force for an instrument, or empty if it has none. */
@@ -607,9 +669,17 @@ public final class PositionManager {
                     + "processing exists (D4b): the journal supports replay, but nothing yet "
                     + "marks an event void and rebuilds from the checkpoint without it.");
         }
+        // Absent means zero. Both amount fields postdate the first version of this type, so a
+        // payload written before them has neither, and zero is the true value there: the terms it
+        // predates could not have been non-zero. That is what lets an old split record replay
+        // rather than read as corruption.
+        BigDecimal gross = a.grossIncomeAmount() == null ? BigDecimal.ZERO : a.grossIncomeAmount();
+        BigDecimal withheld = a.withholdingAmount() == null
+                ? BigDecimal.ZERO : a.withholdingAmount();
+
         boolean hasCashEffect = a.cashAddend().signum() != 0
-                || a.grossIncomeAmount().signum() != 0
-                || a.withholdingAmount().signum() != 0;
+                || gross.signum() != 0
+                || withheld.signum() != 0;
         boolean hasShareEffect = a.sharePreUnit() != a.shareAftUnit() || a.shareAddend() != 0;
 
         if (hasCashEffect && hasShareEffect) {
@@ -621,21 +691,28 @@ public final class PositionManager {
                     + "half-applied. Explanation given: " + a.explanation());
         }
         if (hasCashEffect) {
-            if (a.withholdingAmount().signum() < 0) {
+            if (withheld.signum() < 0) {
                 return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
-                        "withholding of " + a.withholdingAmount().toPlainString() + " is negative. "
+                        "withholding of " + withheld.toPlainString() + " is negative. "
                         + "A positive value is tax deducted at source; a refund or reclaim is a "
                         + "different event whose signed semantics are deliberately undefined in "
                         + "v1. Explanation given: " + a.explanation());
             }
-            BigDecimal expectedNet = a.grossIncomeAmount().subtract(a.withholdingAmount());
+            if (a.paymentCurrency() == null || a.paymentCurrency().isBlank()) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "a cash effect with no paymentCurrency cannot be checked against the "
+                        + "instrument's settlement currency, and booking it would assume a "
+                        + "denomination the message never stated. Explanation given: "
+                        + a.explanation());
+            }
+            BigDecimal expectedNet = gross.subtract(withheld);
             if (expectedNet.compareTo(a.cashAddend()) != 0) {
                 // Three amounts that can disagree are three chances for the books to be wrong in
                 // a way nothing detects afterwards, so the redundancy is checked.
                 return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
                         "the amounts disagree: cashAddend " + a.cashAddend().toPlainString()
-                        + " is not grossIncomeAmount " + a.grossIncomeAmount().toPlainString()
-                        + " minus withholdingAmount " + a.withholdingAmount().toPlainString()
+                        + " is not grossIncomeAmount " + gross.toPlainString()
+                        + " minus withholdingAmount " + withheld.toPlainString()
                         + ", which is " + expectedNet.toPlainString()
                         + ". Only the publisher can say which is right.");
             }
@@ -646,6 +723,14 @@ public final class PositionManager {
                         "no description published for instrument '" + a.instrumentId()
                         + "', so the distribution cannot be checked against its settlement "
                         + "currency");
+            }
+            if (!cashSpec.get().currency().equalsIgnoreCase(a.paymentCurrency())) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "the distribution is paid in " + a.paymentCurrency() + " but instrument '"
+                        + a.instrumentId() + "' settles in " + cashSpec.get().currency()
+                        + ". Converting would need an FX rate and a conversion policy that does "
+                        + "not exist, so it is held rather than booked at a guessed rate. This is "
+                        + "ordinary for an ADR.");
             }
             AccountingIdentity cashIdentity = identityOf(a.strategyId(), a.portfolioId(),
                                                          a.instrumentId());
@@ -661,8 +746,7 @@ public final class PositionManager {
 
             PositionTracker cashTracker = trackerFor(cashIdentity, cashSpec.get());
             return book(h, a, cashIdentity, PositionUpdate.CORPORATE_ACTION,
-                        () -> cashTracker.applyCashDistribution(
-                                a.grossIncomeAmount(), a.withholdingAmount(), a.eventId()));
+                        () -> cashTracker.applyCashDistribution(gross, withheld, a.eventId()));
         }
         if (a.shareAddend() != 0) {
             return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
@@ -717,6 +801,9 @@ public final class PositionManager {
             // post-split terms, and the position reports NO_QUOTE meanwhile, which is the
             // distinction valuationStatus exists to make.
             marks.remove(a.instrumentId());
+            // And the floor, which outlives the mark: removing the mark alone discarded the
+            // markTime the staleness rule reads, so the pre-split quote became acceptable again.
+            valuationFloor.merge(a.instrumentId(), a.eventTime(), Math::max);
         }
         return result;
     }
@@ -790,6 +877,7 @@ public final class PositionManager {
      * left {@code BOOKED} is one some subscriber never heard about.
      */
     public boolean markPublished(String eventId) {
+        unannounced.remove(eventId);
         return ledger.markPublished(eventId);
     }
 
@@ -819,33 +907,7 @@ public final class PositionManager {
      * events are already applied and a redelivery is a duplicate that republishes nothing.
      */
     public List<PositionUpdate> unannouncedUpdates() {
-        List<PositionUpdate> out = new java.util.ArrayList<>();
-        for (EventLedger.Entry e : ledger.inState(EventState.BOOKED)) {
-            AccountingIdentity identity = identityOfPayload(e.payload());
-            if (identity == null) continue;
-            out.add(new PositionUpdate(e.eventId(), identity, e.eventTime(),
-                                       positionPointFor(e.typeId())));
-        }
-        return out;
-    }
-
-    private static AccountingIdentity identityOfPayload(Datum payload) {
-        if (payload instanceof Execution e) {
-            return new AccountingIdentity(e.strategyId(), e.portfolioId(), e.instrumentId());
-        }
-        if (payload instanceof Cost c) {
-            return new AccountingIdentity(c.strategyId(), c.portfolioId(), c.instrumentId());
-        }
-        if (payload instanceof CorpAction a) {
-            return new AccountingIdentity(a.strategyId(), a.portfolioId(), a.instrumentId());
-        }
-        return null;
-    }
-
-    private static String positionPointFor(String typeId) {
-        if (Cost.TYPE_ID.equals(typeId)) return PositionUpdate.CASH_FLOW;
-        if (CorpAction.TYPE_ID.equals(typeId)) return PositionUpdate.CORPORATE_ACTION;
-        return PositionUpdate.TRADE;
+        return List.copyOf(unannounced.values());
     }
 
     public Quarantine quarantine() {
@@ -1069,8 +1131,13 @@ public final class PositionManager {
         // One transition, so held-and-booked cannot both be true: the ledger is the only place
         // either is recorded, and it refuses to move backwards.
         ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
-        return IngestionResult.applied(
-                new PositionUpdate(h.eventId(), identity, h.eventTime(), positionPoint));
+        // Captured here, at the application boundary, because this is the only moment the
+        // intermediate state exists. Reading the tracker later gives whatever it has become.
+        PositionUpdate update = new PositionUpdate(
+                h.eventId(), identity, h.eventTime(), positionPoint,
+                trackers.get(identity).snapshot(), marks.get(identity.instrumentId()));
+        unannounced.put(h.eventId(), update);
+        return IngestionResult.applied(update);
     }
 
     /**
