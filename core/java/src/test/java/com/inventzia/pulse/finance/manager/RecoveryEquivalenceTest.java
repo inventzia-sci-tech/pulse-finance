@@ -428,7 +428,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "2-for-1 split", 1L, 2L, 0L, BigDecimal.ZERO,
-                null, BigDecimal.ZERO, BigDecimal.ZERO));
+                null, null, null, BigDecimal.ZERO, BigDecimal.ZERO));
         assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("20"));
 
@@ -461,7 +461,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "dividend", 1L, 1L, 0L, new BigDecimal("850"),
-                "USD", new BigDecimal("1000"), new BigDecimal("150")));
+                "USD", "USD", "USD", new BigDecimal("1000"), new BigDecimal("150")));
 
         PositionSnapshot expected = m.trackerFor(CL_ALPHA).orElseThrow().snapshot();
         assertThat(expected.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
@@ -493,7 +493,7 @@ class RecoveryEquivalenceTest {
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
                 "dividend", 1L, 1L, 0L, new BigDecimal("850"),
-                "USD", new BigDecimal("1000"), new BigDecimal("150")));
+                "USD", "USD", "USD", new BigDecimal("1000"), new BigDecimal("150")));
 
         Path file = dir.resolve("manager.json");
         m.checkpoint().writeTo(file);
@@ -551,7 +551,8 @@ class RecoveryEquivalenceTest {
                            new BigDecimal("50"), null, null, null));
         m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
                 CL_ALPHA.key(), 1_200L, "ca-1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
-                "2-for-1", 1L, 2L, 0L, BigDecimal.ZERO, null, BigDecimal.ZERO, BigDecimal.ZERO));
+                "2-for-1", 1L, 2L, 0L, BigDecimal.ZERO,
+                null, null, null, BigDecimal.ZERO, BigDecimal.ZERO));
         assertThat(m.valuationFloorFor("CL")).contains(1_200L);
 
         Path file = dir.resolve("manager.json");
@@ -593,6 +594,41 @@ class RecoveryEquivalenceTest {
                 .containsExactly(new BigDecimal("10"), new BigDecimal("17"));
         assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
                 .containsExactly("ev-1", "ev-2");
+    }
+
+    @Test
+    void aVersionOneCashPayloadHeldInACheckpointStillReadsAsADeclaredBreak(@TempDir Path dir) {
+        // The compatibility statement has to hold for payloads embedded in a checkpoint, not only
+        // for ones arriving live: the checkpoint retains the payload of every event it keeps, so a
+        // version-one cash action can come back through recovery. It must come back refused, under
+        // a receipt that still names the break, rather than being readmitted or lost.
+        Path jp = dir.resolve("v1cash.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(new com.inventzia.pulse.finance.schemas.orderflow.CorpAction(
+                CL_ALPHA.key(), 1_200L, "ca-v1", "CA-1", null, "CL", "alpha", "book1", "ibkr",
+                "dividend, old format", 1L, 1L, 0L, new BigDecimal("85"),
+                null, null, null, null, null));
+        assertThat(m.quarantine().isHeld("ca-v1")).isTrue();
+        BigDecimal incomeLive = m.trackerFor(CL_ALPHA).orElseThrow().cumulativeIncome();
+
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.quarantine().isHeld("ca-v1"))
+                .as("still held, with its payload, after the round trip")
+                .isTrue();
+        assertThat(restored.quarantine().held()).extracting(Quarantine.Entry::reason)
+                .anyMatch(r -> r.contains("version-one corporate-action payload")
+                               && r.contains("declared compatibility break"));
+        assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().cumulativeIncome())
+                .as("nothing was booked on either side of the restart")
+                .isEqualByComparingTo(incomeLive)
+                .isEqualByComparingTo(BigDecimal.ZERO);
     }
 
     @Test

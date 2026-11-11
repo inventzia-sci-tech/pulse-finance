@@ -33,7 +33,9 @@ class Quote(BaseModel):
     instrument_id: str = Field(alias="instrumentId")
     """The instrument quoted. The routing key: see the note above on why this keys on the instrument rather than on an accounting identity"""
     quote_time: int = Field(alias="quoteTime")
-    """When the source observed this market, in epoch milliseconds. Becomes markTime on PositionState, where it is the only means a consumer has of judging whether a mark is fresh enough for its purpose"""
+    """When the source observed this market, in epoch milliseconds. Becomes markTime on PositionState, where it is the only means a consumer has of judging whether a mark is fresh enough for its purpose.
+MUST be the venue's observation time, not the time the adapter received, parsed or forwarded the message. Two rules depend on it and neither is recoverable from an arrival time: an older observation must not displace a newer mark, and a quote at or before a corporate action's valuation floor is refused as being priced in the instrument's old units.
+That second rule is a proxy. A timestamp says when a market was seen, not which unit its price is in, so arriving after a split does not prove post-split pricing: a feed slow to adjust can publish a pre-split price stamped after the ex-date, and nothing here would tell the difference. The adapter therefore owes the guarantee that prices are expressed in the units in force at this instant, and a feed that restates history in new units must restamp it. Closing the gap properly needs the quote to carry its own pricing basis, which is a deliberate deferral"""
     source_id: str = Field(alias="sourceId")
     """The source that produced this observation, which scopes venue and any external identifier on it. Required for the same reason as on the trade messages: two sources may describe the same instrument differently, and nothing can separate them afterwards if the namespace was not recorded at ingestion"""
     currency: str

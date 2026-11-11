@@ -193,19 +193,45 @@ properties:
       understates total return on a dividend-paying holding, and booking it as realised PnL would
       include it while calling it trading profit.
 
-  paymentCurrency:
+  grossIncomeCurrency:
     type: string
     description: >
-      The currency all three cash amounts are denominated in, as a three-letter ISO 4217 code.
+      The currency grossIncomeAmount is denominated in, as a three-letter ISO 4217 code.
 
       Required whenever this action has a cash effect, and absent when it has none: a split moves
       no money, so it has no denomination, and forcing one would be inventing a fact.
 
-      Validated against the instrument's settlement currency before anything is booked. A
-      distribution paid in another currency, which is ordinary for an ADR, needs an FX rate and a
-      conversion policy that does not exist, so it is held rather than converted at a guessed rate.
-      Without this field that rule was unenforceable: the manager could read the instrument's
-      currency and had nothing to compare it with.
+      Validated against the instrument's settlement currency, and against the other two cash
+      currencies, before anything is booked. A distribution paid in another currency, which is
+      ordinary for an ADR, needs an FX rate and a conversion policy that does not exist, so it is
+      quarantined rather than converted at a guessed rate.
+
+  withholdingCurrency:
+    type: string
+    description: >
+      The currency withholdingAmount is denominated in, as a three-letter ISO 4217 code.
+
+      Stated separately from the income currency rather than assumed to match it, because the two
+      genuinely come from different places: an adapter commonly reads the gross from one feed field
+      and the tax from another, and those fields have been seen to differ in denomination and in
+      scale, GBP against GBp being the classic. One shared currency field cannot express that
+      disagreement, so it cannot detect it either; three fields that must agree can.
+
+      Required whenever this action has a cash effect, zero withholding included. A payment is one
+      event in one denomination, so stating that no tax was withheld in USD asserts nothing the
+      message does not already know, and leaving it blank would make the absence of tax
+      indistinguishable from an adapter that forgot the field.
+
+  cashCurrency:
+    type: string
+    description: >
+      The currency cashAddend, the net movement, is denominated in, as a three-letter ISO 4217
+      code.
+
+      Required whenever this action has a cash effect. Checked for equality with the other two and
+      with the instrument's settlement currency: an arithmetic identity across amounts in
+      different denominations is not an identity, so the subtraction check on the amounts is only
+      meaningful once all three are known to share a currency.
 
   grossIncomeAmount:
     type: number

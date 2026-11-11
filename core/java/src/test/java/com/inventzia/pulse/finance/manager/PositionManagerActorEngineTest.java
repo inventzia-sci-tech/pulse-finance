@@ -21,12 +21,18 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
+import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
+import com.inventzia.pulse.finance.position.PositionSnapshot;
+import com.inventzia.pulse.finance.position.PositionTracker;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -53,11 +59,14 @@ class PositionManagerActorEngineTest {
     private static final long START = 1_000L;
     private static final long END = 100_000L;
     private static final long FIRST_BEAT = 2_000L;
+    private static final long BEAT_PERIOD = 5_000L;
 
     private static final Topic<HeartBeat> BEATS = new Topic<>("beats", HeartBeat.class);
     private static final Topic<Instrument> INSTRUMENTS = new Topic<>("instruments", Instrument.class);
     private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
     private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
+    private static final Topic<CorpAction> ACTIONS = new Topic<>("actions", CorpAction.class);
+    private static final Topic<Quote> QUOTES = new Topic<>("quotes", Quote.class);
 
     private static final AccountingIdentity ALPHA = new AccountingIdentity("alpha", "book1", "CL");
     private static final AccountingIdentity BETA = new AccountingIdentity("beta", "book1", "CL");
@@ -201,6 +210,320 @@ class PositionManagerActorEngineTest {
                                  id.portfolioId(), "ibkr", "BUY", qty, new BigDecimal("50"),
                                  "USD", "v-" + eventId,
                                  null, null, null, null, null, null, null, null, null);
+        }
+    }
+
+
+    // ------------------------------------------------------------------
+    // One run, every path: held fills, release, distribution, split, delayed quotes,
+    // publication failure and repair, then a restart
+    // ------------------------------------------------------------------
+
+    @Test
+    void oneRunExercisesEveryPathAndSurvivesARestart(@TempDir Path dir) throws Exception {
+        // The scenario the unit tests cover only in pieces, driven through a real engine on a real
+        // bus, so that routing, ordering and lifecycle are observed rather than assumed. What is
+        // asserted is the accounting, the exact published sequence, what is in quarantine and what
+        // is owed - not merely a final quantity, which every one of these paths can reach while
+        // being wrong about how it got there.
+        MultiClientEngine engine = new MultiClientEngine("engine", START, END);
+
+        HeartBeatGateway beat = new HeartBeatGateway("beat", BEATS, "B", BEAT_PERIOD, FIRST_BEAT,
+                                                     START, END);
+        Scenario source = new Scenario("source");
+        PositionManager m = new PositionManager();
+        EventJournal journal = new EventJournal(dir.resolve("run.jsonl"));
+        m.attachJournal(journal);
+        Repairing manager = new Repairing("positions", m, POSITIONS);
+        Capturer capturer = new Capturer("capturer");
+
+        engine.registerPublisher(beat, BEATS, List.of("B"));
+        engine.registerActor(source, Map.of(BEATS, List.of("B")),
+                             Map.of(INSTRUMENTS, List.of("CL"),
+                                    FILLS, List.of(ALPHA.key()),
+                                    ACTIONS, List.of(ALPHA.key()),
+                                    QUOTES, List.of("CL")));
+        engine.registerActor(manager,
+                             Map.of(INSTRUMENTS, List.of("CL"),
+                                    FILLS, List.of(ALPHA.key()),
+                                    ACTIONS, List.of(ALPHA.key()),
+                                    QUOTES, List.of("CL")),
+                             Map.of(POSITIONS, List.of(ALPHA.key())), true);
+        engine.registerActor(capturer, Map.of(POSITIONS, List.of(ALPHA.key())), Map.of());
+
+        Thread engineThread = new Thread(engine, "engine");
+        engineThread.start();
+        RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
+        new Thread(beat, "beat").start();
+        engineThread.join(20_000);
+        assertThat(engine.status()).isIn(GatewayStatus.STOPPED, GatewayStatus.COMPLETE);
+
+        // ---- the accounting ----
+        PositionTracker t = m.trackerFor(ALPHA).orElseThrow();
+        assertThat(t.signedPosition()).as("10 + 7, doubled by the split")
+                .isEqualByComparingTo(new BigDecimal("34"));
+        assertThat(t.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("100"));
+        assertThat(t.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("15"));
+        assertThat(t.cash())
+                .as("17 bought at 50 paid 850 out, and the distribution brought 85 net back")
+                .isEqualByComparingTo(new BigDecimal("-765"));
+        assertThat(t.reconciliationDiscrepancy(BigDecimal.ZERO))
+                .as("the identity holds at mark zero, where it is mark-independent")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+
+        // ---- valuation: the delayed pre-split quote never became the mark ----
+        assertThat(m.valuationFloorFor("CL")).as("the split's event time")
+                .contains(Scenario.splitAt);
+        assertThat(manager.markRejectedCount())
+                .as("the delayed pre-split quote, refused as priced in the old units").isOne();
+        assertThat(m.markFor("CL")).isPresent();
+        assertThat(m.markFor("CL").orElseThrow().price())
+                .as("the post-split quote, mid of 30 and 32")
+                .isEqualByComparingTo(new BigDecimal("31"));
+
+        // ---- quarantine: what is held, and why ----
+        assertThat(m.quarantine().held()).extracting(Quarantine.Entry::eventId)
+                .as("only the foreign-currency distribution, which can never be booked here")
+                .containsExactly("ca-eur");
+        assertThat(m.quarantine().held().get(0).reason())
+                .contains("paid in EUR").contains("settles in USD");
+        assertThat(m.stateOf("f1")).contains(EventState.PUBLISHED);
+        assertThat(m.stateOf("f2")).contains(EventState.PUBLISHED);
+
+        // ---- nothing is owed: the failed publication was repaired on the bus ----
+        assertThat(manager.publishFailureCount()).as("the distribution's first attempt").isOne();
+        assertThat(manager.unpublished()).isEmpty();
+        assertThat(m.bookedButUnpublished()).isEmpty();
+        assertThat(m.unannouncedUpdates()).isEmpty();
+
+        // ---- the exact published sequence, as it happened ----
+        assertThat(capturer.received).extracting(Position::signedPosition)
+                .as("10 and 17 as the two held fills released, 17 again when the distribution's "
+                    + "failed publication was repaired, 34 after the split")
+                .containsExactly(10L, 17L, 17L, 34L);
+        assertThat(capturer.received).extracting(Position::positionPoint)
+                .as("a paid distribution is a corporate-action point, not a cash-flow one: the "
+                    + "cash-flow code is for external contributions and withdrawals")
+                .containsExactly("ID_TRD", "ID_TRD", "CACT", "CACT");
+        assertThat(capturer.received).extracting(Position::positionTime)
+                .as("each under the event time of the transition it describes, the repaired one "
+                    + "included: a republication is not a new position point")
+                .isSorted();
+        assertThat(capturer.routedKeys).as("every one on the accounting identity's key")
+                .containsOnly(ALPHA.key());
+
+        // ---- and a restart reproduces all of it ----
+        PositionSnapshot before = t.snapshot();
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        journal.close();
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("run.jsonl")));
+
+        assertThat(restored.trackerFor(ALPHA).orElseThrow().snapshot())
+                .as("every accumulator, not just the quantity")
+                .isEqualTo(before);
+        assertThat(restored.valuationFloorFor("CL")).contains(Scenario.splitAt);
+        assertThat(restored.markFor("CL").orElseThrow().price())
+                .isEqualByComparingTo(new BigDecimal("31"));
+        assertThat(restored.quarantine().held()).extracting(Quarantine.Entry::eventId)
+                .containsExactly("ca-eur");
+        assertThat(restored.unannouncedUpdates()).isEmpty();
+        assertThat(restored.bookedButUnpublished()).isEmpty();
+    }
+
+    @Test
+    void aReleaseOnALaterTickIsRetainedBecauseTheBusRefusesABackdatedPublication()
+            throws Exception {
+        // An open defect, asserted rather than described, because the scenario above had to be
+        // shaped around it and that shaping must not hide it.
+        //
+        // Two rules collide. A deferred update reports the position as it was, under the event
+        // time of the transition it describes: publishing today's figures under yesterday's time
+        // would announce a position that never held. And the bus refuses an acausal publish - an
+        // event stamped before the current simulation time. A fill held past its own tick,
+        // released when its instrument arrives later, therefore cannot be published at all: the
+        // booking stands, the update is retained, and no subscriber ever sees it.
+        //
+        // What is correct today is that nothing is lost. What is not yet decided is how a
+        // published position carries two times - the accounting time of the transition and the
+        // bus time of the publication - which the old A_Datum distinguished and this schema
+        // currently collapses into one. Until that is settled, every release across a tick
+        // boundary, and every pending publication recovered from a checkpoint, is owed and
+        // unsendable. This test fails the moment that is fixed, which is the intent.
+        MultiClientEngine engine = new MultiClientEngine("engine", START, END);
+
+        HeartBeatGateway beat = new HeartBeatGateway("beat", BEATS, "B", BEAT_PERIOD, FIRST_BEAT,
+                                                     START, END);
+        LateInstrument source = new LateInstrument("source");
+        PositionManagerActor manager =
+                new PositionManagerActor("positions", new PositionManager(), POSITIONS);
+        Capturer capturer = new Capturer("capturer");
+
+        engine.registerPublisher(beat, BEATS, List.of("B"));
+        engine.registerActor(source, Map.of(BEATS, List.of("B")),
+                             Map.of(INSTRUMENTS, List.of("CL"), FILLS, List.of(ALPHA.key())));
+        engine.registerActor(manager,
+                             Map.of(INSTRUMENTS, List.of("CL"), FILLS, List.of(ALPHA.key())),
+                             Map.of(POSITIONS, List.of(ALPHA.key())), true);
+        engine.registerActor(capturer, Map.of(POSITIONS, List.of(ALPHA.key())), Map.of());
+
+        Thread engineThread = new Thread(engine, "engine");
+        engineThread.start();
+        RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
+        new Thread(beat, "beat").start();
+        engineThread.join(20_000);
+
+        // The booking is real: held on arrival, then booked when the instrument took effect.
+        assertThat(manager.quarantinedCount()).isOne();
+        assertThat(manager.manager().trackerFor(ALPHA).orElseThrow().signedPosition())
+                .isEqualByComparingTo(new BigDecimal("10"));
+
+        // The publication is not, and is owed rather than discarded.
+        assertThat(capturer.received).as("no subscriber can be reached for a backdated point")
+                .isEmpty();
+        assertThat(manager.publishFailureCount()).isPositive();
+        assertThat(manager.unpublished()).extracting(Position::signedPosition)
+                .as("retained, with the position it described, for whenever this can be sent")
+                .containsExactly(10L);
+        assertThat(manager.manager().bookedButUnpublished())
+                .as("and the lifecycle says so, rather than reporting it published")
+                .isNotEmpty();
+    }
+
+    /** Publishes a fill on one tick and the instrument it needs on the next. */
+    private static final class LateInstrument extends AbstractActor {
+        private int step;
+
+        LateInstrument(String name) { super(name); }
+
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            long t = payload.getDatumTime();
+            if (step++ == 0) {
+                publish(FILLS, new Execution(ALPHA.key(), t, "ev-held", "CL", "alpha", "book1",
+                                             "ibkr", "BUY", 10L, new BigDecimal("50"), "USD",
+                                             "v-held", null, null, null, null, null, null, null,
+                                             null, null));
+            } else if (step == 2) {
+                publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+                                                    2, "NYMEX", null, "Energy", "Crude", "WTI"));
+            }
+        }
+    }
+
+    /**
+     * Fails the first publication attempt once, and repairs it on the same tick.
+     *
+     * <p>Repaired on the next event of that tick rather than the next beat, because a retained
+     * update keeps the event time of the transition it describes and the bus refuses a publish
+     * stamped before the current simulation time. Within the tick the republication travels the
+     * real bus, which is what makes this a repair rather than a claim that one is retained.
+     */
+    private static final class Repairing extends PositionManagerActor {
+        private boolean failed;
+
+        Repairing(String name, PositionManager m, Topic<Position> topic) { super(name, m, topic); }
+
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            if (!unpublished().isEmpty()
+                    && unpublished().get(0).positionTime() == payload.getDatumTime()) {
+                republishUnpublished();
+            }
+            super.onEvent(topic, payload);
+        }
+
+        @Override
+        protected void emit(Position position) {
+            if (!failed && PositionUpdate.CORPORATE_ACTION.equals(position.positionPoint())) {
+                // The distribution's publication, chosen because another event follows it on that
+                // tick: a failure on the last publication of a tick could not be repaired causally
+                // at all, which is the open defect this scenario deliberately does not rely on.
+                failed = true;
+                throw new IllegalStateException("subscriber unavailable");
+            }
+            super.emit(position);
+        }
+    }
+
+    /**
+     * One step per beat, in the order a day would deliver them.
+     *
+     * <p>Every event is stamped with the tick that carries it, because the bus refuses an acausal
+     * publish: an event stamped before the current simulation time is rejected. That shapes the
+     * scenario rather than being worked around. The two cases that look like exceptions are not:
+     * the held fills are released on the tick they arrived on, by publishing their instrument
+     * after them within that same tick, and the delayed quote is stamped exactly at the split's
+     * event time, which is the valuation floor, so it is refused as pre-split pricing without
+     * needing to be backdated.
+     */
+    private static final class Scenario extends AbstractActor {
+        private int step;
+        static volatile long splitAt;
+
+        Scenario(String name) { super(name); }
+
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            long t = payload.getDatumTime();
+            switch (step++) {
+                case 0 -> {
+                    // Two fills before any instrument description, so both are held; the
+                    // description follows on the same tick and releases them in arrival order.
+                    publish(FILLS, fill("f1", 10L, "50", t));
+                    publish(FILLS, fill("f2", 7L, "50", t));
+                    publish(INSTRUMENTS, instrument(t));
+                }
+                case 1 -> {
+                    // One distribution that can never be booked here, one that can. The second's
+                    // first publication fails; the quote behind it on the same tick is what the
+                    // actor repairs on, so the republication is causal and travels the real bus.
+                    publish(ACTIONS, distribution("ca-eur", t, "EUR", "100", "0", "100"));
+                    publish(ACTIONS, distribution("ca-usd", t, "USD", "100", "15", "85"));
+                    publish(QUOTES, quote(t, "60", "62"));
+                }
+                case 2 -> {
+                    splitAt = t;
+                    publish(ACTIONS, split("ca-split", t));
+                    // Stamped at the floor itself: a quote priced in the old units, arriving after
+                    // the action that changed them. Refused without being backdated.
+                    publish(QUOTES, quote(t, "60", "62"));
+                }
+                case 3 -> publish(QUOTES, quote(t, "30", "32"));   // post-split, eligible
+                default -> { }
+            }
+        }
+
+        private static Execution fill(String eventId, long qty, String price, long t) {
+            return new Execution(ALPHA.key(), t, eventId, "CL", "alpha", "book1", "ibkr",
+                                 "BUY", qty, new BigDecimal(price), "USD", "v-" + eventId,
+                                 null, null, null, null, null, null, null, null, null);
+        }
+
+        private static Instrument instrument(long t) {
+            return new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+                                  2, "NYMEX", null, "Energy", "Crude", "WTI");
+        }
+
+        private static Quote quote(long t, String bid, String ask) {
+            return new Quote("CL", t, "feed", "USD", new BigDecimal(bid), new BigDecimal(ask),
+                             null, null, null);
+        }
+
+        private static CorpAction distribution(String eventId, long t, String ccy,
+                                               String gross, String withheld, String net) {
+            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, "CL",
+                                  "alpha", "book1", "ibkr", "cash distribution",
+                                  1L, 1L, 0L, new BigDecimal(net), ccy, ccy, ccy,
+                                  new BigDecimal(gross), new BigDecimal(withheld));
+        }
+
+        private static CorpAction split(String eventId, long t) {
+            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, "CL",
+                                  "alpha", "book1", "ibkr", "2-for-1 split",
+                                  1L, 2L, 0L, BigDecimal.ZERO, null, null, null, null, null);
         }
     }
 

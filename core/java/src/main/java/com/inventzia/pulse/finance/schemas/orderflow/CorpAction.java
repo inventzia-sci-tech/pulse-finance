@@ -52,7 +52,9 @@ public record CorpAction(
     @JsonProperty(value = "shareAftUnit", required = true) long shareAftUnit,
     @JsonProperty(value = "shareAddend", required = true) long shareAddend,
     @JsonProperty(value = "cashAddend", required = true) BigDecimal cashAddend,
-    @JsonProperty("paymentCurrency") @Nullable String paymentCurrency,
+    @JsonProperty("grossIncomeCurrency") @Nullable String grossIncomeCurrency,
+    @JsonProperty("withholdingCurrency") @Nullable String withholdingCurrency,
+    @JsonProperty("cashCurrency") @Nullable String cashCurrency,
     @JsonProperty("grossIncomeAmount") @Nullable BigDecimal grossIncomeAmount,
     @JsonProperty("withholdingAmount") @Nullable BigDecimal withholdingAmount
 ) implements Datum {

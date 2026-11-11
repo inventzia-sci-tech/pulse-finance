@@ -503,6 +503,35 @@ class PositionManagerActorTest {
                                  new BigDecimal("60.000000000000"));
     }
 
+    @Test
+    void theImmediatePathReportsTenThenSeventeenAsWell() {
+        // The same expectation as the deferred, adopted and restarted paths, asserted here so the
+        // four are one contract rather than four accidents: whichever route an update reaches a
+        // subscriber by, it reports the position the booking produced.
+        Capturing a = new Capturing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 7, "50"));
+
+        assertThat(a.published).extracting(Position::signedPosition).containsExactly(10L, 17L);
+    }
+
+    @Test
+    void republicationAfterFailureReportsTenThenSeventeenInOrder() {
+        // Both publications fail, so both are retained, and the tracker has reached 17 by the time
+        // either is retried. Retrying from the captured updates reports 10 then 17; retrying from
+        // the manager's current state would report 17 twice, and in no guaranteed order.
+        Failing a = new Failing(new PositionManager(), POSITIONS);
+        a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
+        a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 7, "50"));
+        assertThat(a.unpublished()).hasSize(2);
+
+        a.failing = false;
+        assertThat(a.republishUnpublished()).isEqualTo(2);
+        assertThat(a.delivered).extracting(Position::signedPosition).containsExactly(10L, 17L);
+    }
+
     /** Captures published states, with no position topic so only states are observed. */
     private static final class StateCapturing extends PositionManagerActor {
         final List<PositionState> states = new ArrayList<>();

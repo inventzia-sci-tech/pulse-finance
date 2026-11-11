@@ -53,6 +53,39 @@ import java.util.function.Supplier;
  * anyway. "Mono" is also gone from the name: the old class served one strategy and let the topic
  * name carry which, while this keys trackers by the full identity triple.
  *
+ * <h2>Post-split quote eligibility is an adapter contract, not an inference</h2>
+ *
+ * <p>When a split applies, the instrument's unit changes, and every price per unit observed before
+ * it is in the old unit. Valuation is therefore withdrawn and a <b>valuation floor</b> is recorded
+ * at the action's event time, kept in the checkpoint and independent of whatever mark is or is not
+ * in force: the floor must outlive the mark it invalidated, or a restart would forget that the
+ * unit ever changed. A quote whose {@code quoteTime} is at or before the floor is refused.
+ *
+ * <p><b>That rule is a proxy, and the proxy is only as good as the adapter.</b> A timestamp says
+ * when a market was observed, not which unit its price is expressed in, so arrival after the split
+ * is not proof of post-split pricing: a feed that is slow to adjust can publish a pre-split price
+ * stamped after the ex-date, and nothing in the message would distinguish it. What the manager can
+ * enforce is a necessary condition; the sufficient one has to come from the publisher. An adapter
+ * feeding this manager must therefore guarantee:
+ *
+ * <ul>
+ *   <li>{@code quoteTime} is the <b>venue's observation time</b> for the market, not the time the
+ *       adapter received, parsed or forwarded it. A receipt time is monotonic in arrival and says
+ *       nothing about pricing basis, which is precisely the inference being avoided.</li>
+ *   <li>Prices are expressed in the units in force <b>at that observation time</b>. A feed that
+ *       restates history in new units must restamp it, and a feed that cannot must not be used as
+ *       a valuation source across an action.</li>
+ *   <li>The corporate action's {@code eventTime} is the moment the new unit takes effect on that
+ *       venue, so that the floor divides the two regimes rather than falling inside one.</li>
+ * </ul>
+ *
+ * <p>The residual risk is named rather than hidden: a publisher that violates the first two can
+ * still mark a post-split position at a pre-split price, and no rule available here would catch
+ * it. Closing it needs the quote to carry its own pricing basis: a unit or adjustment-sequence
+ * number the manager could compare rather than infer, which is a schema change deferred, not an
+ * oversight. Until then the floor is the strongest rule a timestamp supports, and that is said in
+ * the quarantine receipt so a reader of the incident is not misled about what was proved.
+ *
  * <h2>External input never throws; it quarantines</h2>
  *
  * <p>This is the contract that shapes every method here. A fill for an unknown instrument, a
@@ -440,7 +473,7 @@ public final class PositionManager {
                     "no description published for instrument '" + q.instrumentId()
                     + "', so the quote cannot be checked against its settlement currency");
         }
-        if (!spec.get().currency().equalsIgnoreCase(q.currency())) {
+        if (!sameCurrency(spec.get().currency(), q.currency())) {
             return MarkResult.rejected(
                     "quote is in " + q.currency() + " but instrument '" + q.instrumentId()
                     + "' settles in " + spec.get().currency()
@@ -559,7 +592,7 @@ public final class PositionManager {
                     + "multiplier, currency and quantity scale are unknown. The fill is real and "
                     + "is kept: an unknown instrument is not a reason to drop it");
         }
-        if (!spec.get().currency().equalsIgnoreCase(e.currency())) {
+        if (!sameCurrency(spec.get().currency(), e.currency())) {
             return hold(e, e.eventId(), Execution.TYPE_ID, e.sourceId(), e.eventTime(),
                     "fill is in " + e.currency() + " but instrument '" + e.instrumentId()
                     + "' settles in " + spec.get().currency() + ". applyTrade does not check "
@@ -618,7 +651,7 @@ public final class PositionManager {
                     "no description published for instrument '" + c.instrumentId()
                     + "', so the charge cannot be checked against its settlement currency");
         }
-        if (!spec.get().currency().equalsIgnoreCase(c.currency())) {
+        if (!sameCurrency(spec.get().currency(), c.currency())) {
             return hold(c, c.eventId(), Cost.TYPE_ID, c.sourceId(), c.eventTime(),
                     "charge is in " + c.currency() + " but instrument '" + c.instrumentId()
                     + "' settles in " + spec.get().currency());
@@ -698,12 +731,61 @@ public final class PositionManager {
                         + "different event whose signed semantics are deliberately undefined in "
                         + "v1. Explanation given: " + a.explanation());
             }
-            if (a.paymentCurrency() == null || a.paymentCurrency().isBlank()) {
+            if (isVersionOneCashPayload(a)) {
+                // A declared compatibility break, named as one so the receipt does not blame the
+                // publisher for a field it could not have sent. The amounts and their currencies
+                // all postdate this type's first version, so a cash-bearing payload written then
+                // carries a net movement and nothing else. Migration is impossible rather than
+                // unimplemented: splitting a net into a gross and a withholding is a guess, the
+                // two terms land in different places in the reconciliation identity, and a guess
+                // there would misstate performance while leaving the identity whole, which is the
+                // one error class the identity exists to catch. Share-only payloads of that
+                // vintage do migrate, because absent amounts are genuinely zero there.
                 return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
-                        "a cash effect with no paymentCurrency cannot be checked against the "
+                        "this is a version-one corporate-action payload with a cash effect: net "
+                        + a.cashAddend().toPlainString() + " and no gross, withholding or "
+                        + "currency, none of which existed when it was written. Support for it "
+                        + "is a declared compatibility break, not a gap: a net cannot be split "
+                        + "into income and tax without guessing, and the two are booked to "
+                        + "different terms. Share-only payloads of that version still replay. "
+                        + "Republish this action in the current format.");
+            }
+            String missing = firstMissingCashCurrency(a);
+            if (missing != null) {
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "a cash effect with no " + missing + " cannot be checked against the "
                         + "instrument's settlement currency, and booking it would assume a "
-                        + "denomination the message never stated. Explanation given: "
+                        + "denomination the message never stated. Each of the three amounts "
+                        + "carries its own currency, zero withholding included, so a forgotten "
+                        + "field is distinguishable from a genuine zero. Explanation given: "
                         + a.explanation());
+            }
+            String malformed = firstMalformedCashCurrency(a);
+            if (malformed != null) {
+                // Checked before any comparison, because the comparisons are case-insensitive and
+                // would equate GBP with GBp. Those are not the same denomination: one is pounds
+                // and the other pence, and the pence convention is not an ISO 4217 code at all.
+                // Equating them would turn a hundredfold error into a silent pass, so a code that
+                // is not three uppercase letters is refused rather than compared.
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        malformed + " is not an ISO 4217 code: three letters, all of one case, "
+                        + "are expected. A minor-unit convention such as GBp for pence is not a "
+                        + "currency code, and is refused rather than read case-insensitively as "
+                        + "its major unit, which would understate the amount a hundredfold.");
+            }
+            if (!a.grossIncomeCurrency().equalsIgnoreCase(a.withholdingCurrency())
+                    || !a.grossIncomeCurrency().equalsIgnoreCase(a.cashCurrency())) {
+                // Checked before the subtraction below, because an identity across amounts in
+                // different denominations is not an identity: gross 100 GBP less withholding 15
+                // GBp is not 85 of anything. An adapter reading gross and tax from different feed
+                // fields is exactly how that arises, and one shared currency field could not
+                // express the disagreement, so it could not detect it.
+                return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
+                        "the three cash amounts are denominated differently: gross in "
+                        + a.grossIncomeCurrency() + ", withholding in " + a.withholdingCurrency()
+                        + ", net in " + a.cashCurrency() + ". One payment has one denomination, "
+                        + "and the amounts cannot be checked against each other across two. Only "
+                        + "the publisher can say which is right.");
             }
             BigDecimal expectedNet = gross.subtract(withheld);
             if (expectedNet.compareTo(a.cashAddend()) != 0) {
@@ -724,9 +806,9 @@ public final class PositionManager {
                         + "', so the distribution cannot be checked against its settlement "
                         + "currency");
             }
-            if (!cashSpec.get().currency().equalsIgnoreCase(a.paymentCurrency())) {
+            if (!sameCurrency(cashSpec.get().currency(), a.cashCurrency())) {
                 return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
-                        "the distribution is paid in " + a.paymentCurrency() + " but instrument '"
+                        "the distribution is paid in " + a.cashCurrency() + " but instrument '"
                         + a.instrumentId() + "' settles in " + cashSpec.get().currency()
                         + ". Converting would need an FX rate and a conversion policy that does "
                         + "not exist, so it is held rather than booked at a guessed rate. This is "
@@ -1192,6 +1274,75 @@ public final class PositionManager {
      */
     private PositionTracker trackerFor(AccountingIdentity identity, InstrumentSpec spec) {
         return trackers.computeIfAbsent(identity, id -> PositionTracker.startingFlat(spec));
+    }
+
+    /**
+     * A description of the first cash currency that is not a well-formed ISO 4217 code, or null
+     * if all three are. The code is also the unit: GBP and GBp differ by a factor of a hundred,
+     * so a code outside the standard cannot be compared with one inside it.
+     */
+    private static String firstMalformedCashCurrency(CorpAction a) {
+        if (!ISO_4217.matcher(a.grossIncomeCurrency()).matches()) {
+            return "grossIncomeCurrency '" + a.grossIncomeCurrency() + "'";
+        }
+        if (!ISO_4217.matcher(a.withholdingCurrency()).matches()) {
+            return "withholdingCurrency '" + a.withholdingCurrency() + "'";
+        }
+        if (!ISO_4217.matcher(a.cashCurrency()).matches()) {
+            return "cashCurrency '" + a.cashCurrency() + "'";
+        }
+        return null;
+    }
+
+    private static final java.util.regex.Pattern ISO_4217 =
+            java.util.regex.Pattern.compile("[A-Z]{3}|[a-z]{3}");
+
+    /**
+     * Whether a currency code arriving from outside denotes the same currency as a settled
+     * {@link InstrumentSpec} currency, which is already normalised to upper case.
+     *
+     * <p>Comparison is case-insensitive, so a feed writing {@code usd} is accepted: that is a
+     * formatting slip with one reading. A MIXED-case code is not, because that is where
+     * minor-unit conventions live: {@code GBp} means pence and {@code GBP} means pounds, and
+     * comparing them case-insensitively would read a hundredfold error as a match. A code that
+     * is not three letters of one case therefore matches nothing and is reported as a mismatch
+     * against the instrument, naming both codes.
+     */
+    /**
+     * Whether this is a corporate action written before the income, withholding and currency
+     * fields existed, carrying a cash effect expressed only as a net movement.
+     *
+     * <p>Distinguished from a current message that forgot a field by requiring that ALL five
+     * postdating fields are absent: a publisher omitting one sent the others, and deserves the
+     * message that names what is missing rather than one about a format it is not using.
+     */
+    private static boolean isVersionOneCashPayload(CorpAction a) {
+        return a.cashAddend().signum() != 0
+                && a.grossIncomeAmount() == null && a.withholdingAmount() == null
+                && a.grossIncomeCurrency() == null && a.withholdingCurrency() == null
+                && a.cashCurrency() == null;
+    }
+
+    private static boolean sameCurrency(String settled, String declared) {
+        return declared != null && ISO_4217.matcher(declared).matches()
+                && settled.equalsIgnoreCase(declared);
+    }
+
+    /**
+     * The name of the first cash currency this action leaves unstated, or null if all three are
+     * present. Checked as a group because one payment has one denomination: a message that states
+     * two of the three has not said less, it has said something inconsistent with being one
+     * payment.
+     */
+    private static String firstMissingCashCurrency(CorpAction a) {
+        if (a.grossIncomeCurrency() == null || a.grossIncomeCurrency().isBlank()) {
+            return "grossIncomeCurrency";
+        }
+        if (a.withholdingCurrency() == null || a.withholdingCurrency().isBlank()) {
+            return "withholdingCurrency";
+        }
+        if (a.cashCurrency() == null || a.cashCurrency().isBlank()) return "cashCurrency";
+        return null;
     }
 
     private IngestionResult hold(Datum payload, String eventId, String typeId, String sourceId,

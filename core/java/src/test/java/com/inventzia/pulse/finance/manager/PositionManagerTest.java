@@ -175,6 +175,38 @@ class PositionManagerTest {
     }
 
     @Test
+    void aFillQuotedInPenceIsHeldRatherThanReadAsPounds() {
+        // The same trap the distribution currencies exposed, on the fill path: the comparison is
+        // case-insensitive, so GBp would have matched a GBP instrument and the fill would have
+        // been booked at a hundredth of its value. A mixed-case code matches nothing.
+        PositionManager m = new PositionManager();
+        m.accept(new Instrument("VOD", 1_000L, "STK", "GBP", BigDecimal.ONE, 0,
+                                2, "LSE", null, "Telecom", "Telecom", "Vodafone"));
+        Execution pence = new Execution(
+                new AccountingIdentity("alpha", "book1", "VOD").key(), 1_100L, "ev-gbx", "VOD",
+                "alpha", "book1", "ibkr", "BUY", 10L, new BigDecimal("7500"), "GBp", "v-1",
+                null, null, null, null, null, null, null, null, null);
+
+        IngestionResult r = m.accept(pence);
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("GBp").contains("GBP");
+        assertThat(m.trackers()).as("nothing booked at a hundredth of its value").isEmpty();
+    }
+
+    @Test
+    void aFillInLowerCaseIsStillTheSameCurrency() {
+        // Distinguished from the case above on purpose: lower case is a formatting slip with one
+        // reading, and refusing it would quarantine good fills for nothing.
+        PositionManager m = managerWithCl();
+        Execution lower = new Execution(
+                CL_ALPHA.key(), 1_100L, "ev-1", "CL", "alpha", "book1", "ibkr",
+                "BUY", 10L, new BigDecimal("50"), "usd", "v-1",
+                null, null, null, null, null, null, null, null, null);
+
+        assertThat(m.accept(lower).wasApplied()).isTrue();
+    }
+
+    @Test
     void anUnknownSideCodeIsHeld() {
         PositionManager m = managerWithCl();
         Execution odd = fill("ev-1", "SELLSHORT", 10, "50");

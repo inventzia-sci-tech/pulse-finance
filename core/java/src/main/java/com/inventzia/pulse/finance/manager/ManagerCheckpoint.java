@@ -100,6 +100,33 @@ public record ManagerCheckpoint(
      * {@link PositionSnapshot} defaults them for exactly this reason, which is the one leniency in
      * that record. A file from a version this code does not know is refused, because a field it
      * cannot see is state that would be silently dropped.
+     *
+     * <h2>What version 1 carries, and the one break that is declared rather than migrated</h2>
+     *
+     * <p>Readability of the file is not the same as replayability of everything inside it. A
+     * checkpoint embeds the payload of every event it retains, so a version-1 file can contain
+     * corporate-action payloads written before the income, withholding and currency fields
+     * existed. Those divide in two:
+     *
+     * <ul>
+     *   <li><b>Share-only actions migrate.</b> A split carries no cash, so absent amounts are
+     *       genuinely zero and absent currencies denote nothing missing. Such a payload replays
+     *       and books identically, which {@code anOldFormatCorpActionPayloadReplaysInsteadOfReading
+     *       AsCorruption} holds.</li>
+     *   <li><b>Cash-bearing actions do not, and the break is declared.</b> Such a payload states a
+     *       net movement and nothing else. Splitting a net into a gross and a withholding is a
+     *       guess; the two terms are booked to different places in the reconciliation identity, so
+     *       a guess would misstate performance while leaving the identity whole, the one error
+     *       class the identity exists to catch. Migration is therefore impossible rather than
+     *       unimplemented. The payload is quarantined under a receipt that names it as a declared
+     *       break and asks for republication in the current format.</li>
+     * </ul>
+     *
+     * <p>Accepted rather than engineered around because there is no retained data to support: this
+     * is pre-release, no version-1 checkpoint exists outside a test, and the honest statement is
+     * that version-1 recovery works for everything those files can actually contain except a cash
+     * distribution nobody has ever written. Claiming unqualified version-1 recovery would be the
+     * false part.
      */
     public static final int OLDEST_READABLE_VERSION = 1;
 

@@ -65,11 +65,21 @@ class CorporateActionTest {
                                            String gross, String withholding, String net,
                                            String supersedes, String explanation) {
         boolean cash = !net.equals("0") || !gross.equals("0") || !withholding.equals("0");
+        String ccy = cash ? "USD" : null;
         return new CorpAction(EQ.key(), 1_200L, eventId, "CA-1", supersedes, "ACME",
                               "alpha", "book1", "ibkr", explanation,
                               pre, aft, shareAddend, new BigDecimal(net),
-                              cash ? "USD" : null,
+                              ccy, ccy, ccy,
                               new BigDecimal(gross), new BigDecimal(withholding));
+    }
+
+    /** A paid distribution with each of the three cash currencies stated independently. */
+    private static CorpAction denominated(String grossCcy, String withholdingCcy, String netCcy) {
+        return new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                              "alpha", "book1", "ibkr", "dividend",
+                              1L, 1L, 0L, new BigDecimal("85"),
+                              grossCcy, withholdingCcy, netCcy,
+                              new BigDecimal("100"), new BigDecimal("15"));
     }
 
     private static CorpAction split(String eventId, long pre, long aft) {
@@ -274,12 +284,7 @@ class CorporateActionTest {
         // Without a payment currency on the message this rule was unenforceable: the manager could
         // read the instrument's settlement currency and had nothing to compare it with.
         PositionManager m = managerWithPosition(100, "10");
-        CorpAction inEur = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
-                                          "alpha", "book1", "ibkr", "dividend in EUR",
-                                          1L, 1L, 0L, new BigDecimal("100"), "EUR",
-                                          new BigDecimal("100"), BigDecimal.ZERO);
-
-        IngestionResult r = m.accept(inEur);
+        IngestionResult r = m.accept(denominated("EUR", "EUR", "EUR"));
         assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
         assertThat(r.detail()).contains("paid in EUR").contains("settles in USD")
                 .contains("ADR");
@@ -288,20 +293,75 @@ class CorporateActionTest {
     }
 
     @Test
-    void aCashEffectWithNoPaymentCurrencyIsHeld() {
-        PositionManager m = managerWithPosition(100, "10");
-        CorpAction noCurrency = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
-                                               "alpha", "book1", "ibkr", "dividend",
-                                               1L, 1L, 0L, new BigDecimal("100"), null,
-                                               new BigDecimal("100"), BigDecimal.ZERO);
-
-        assertThat(m.accept(noCurrency).detail())
-                .contains("no paymentCurrency")
+    void eachOfTheThreeCashCurrenciesIsRequiredByName() {
+        // Named individually so the quarantine receipt says which field the adapter forgot,
+        // rather than that something about the denomination was wrong.
+        assertThat(managerWithPosition(100, "10").accept(denominated(null, "USD", "USD")).detail())
+                .contains("no grossIncomeCurrency")
                 .contains("assume a denomination the message never stated");
+        assertThat(managerWithPosition(100, "10").accept(denominated("USD", null, "USD")).detail())
+                .contains("no withholdingCurrency");
+        assertThat(managerWithPosition(100, "10").accept(denominated("USD", "USD", null)).detail())
+                .contains("no cashCurrency");
     }
 
     @Test
-    void aSplitNeedsNoPaymentCurrencyBecauseItMovesNoMoney() {
+    void zeroWithholdingStillNeedsItsCurrency() {
+        // Otherwise a forgotten field and a genuine absence of tax are the same message.
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction untaxed = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                            "alpha", "book1", "ibkr", "untaxed dividend",
+                                            1L, 1L, 0L, new BigDecimal("100"),
+                                            "USD", null, "USD",
+                                            new BigDecimal("100"), BigDecimal.ZERO);
+        assertThat(m.accept(untaxed).detail()).contains("no withholdingCurrency");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void theMinorUnitConventionIsRefusedRatherThanEquatedWithItsMajorUnit() {
+        // 100 GBP gross less 15 GBp withheld is not 85 of anything, and every comparison here is
+        // case-insensitive, so GBp would have passed as GBP: a hundredfold error reading as a
+        // match. Well-formedness is therefore checked before any comparison.
+        PositionManager m = managerWithPosition(100, "10");
+        IngestionResult r = m.accept(denominated("GBP", "GBp", "GBP"));
+
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("withholdingCurrency 'GBp'")
+                .contains("three letters, all of one case")
+                .contains("hundredfold");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .as("quarantined before any mutation")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void amountsDenominatedDifferentlyAreQuarantinedBeforeTheyAreCompared() {
+        // The figures agree arithmetically and disagree in meaning, so the subtraction check
+        // would have passed them. The currency disagreement is checked first.
+        PositionManager m = managerWithPosition(100, "10");
+        IngestionResult r = m.accept(denominated("USD", "EUR", "USD"));
+
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("gross in USD").contains("withholding in EUR")
+                .contains("one denomination");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .as("quarantined before any mutation")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeWithholding())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aNetAmountDenominatedApartFromTheIncomeIsQuarantined() {
+        PositionManager m = managerWithPosition(100, "10");
+        assertThat(m.accept(denominated("USD", "USD", "EUR")).detail())
+                .contains("net in EUR").contains("one denomination");
+    }
+
+    @Test
+    void aSplitNeedsNoCashCurrencyBecauseItMovesNoMoney() {
         PositionManager m = managerWithPosition(100, "10");
         assertThat(m.accept(split("ca-1", 1, 2)).wasApplied())
                 .as("forcing a currency onto a split would be inventing a fact")
@@ -316,7 +376,8 @@ class CorporateActionTest {
         PositionManager m = managerWithPosition(100, "10");
         CorpAction oldFormat = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
                                               "alpha", "book1", "ibkr", "2-for-1 split",
-                                              1L, 2L, 0L, BigDecimal.ZERO, null, null, null);
+                                              1L, 2L, 0L, BigDecimal.ZERO,
+                                              null, null, null, null, null);
 
         assertThat(m.accept(oldFormat).wasApplied()).isTrue();
         assertThat(m.trackerFor(EQ).orElseThrow().signedPosition())
@@ -326,14 +387,47 @@ class CorporateActionTest {
     }
 
     @Test
+    void aVersionOneCashPayloadIsRefusedAsADeclaredBreakNotAForgottenField() {
+        // The receipt must not blame the publisher for fields that did not exist when the payload
+        // was written, and must not imply a migration is coming: a net cannot be split into
+        // income and tax without guessing, and the two are booked to different terms.
+        PositionManager m = managerWithPosition(100, "10");
+        CorpAction v1 = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
+                                       "alpha", "book1", "ibkr", "dividend, old format",
+                                       1L, 1L, 0L, new BigDecimal("85"),
+                                       null, null, null, null, null);
+
+        IngestionResult r = m.accept(v1);
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail())
+                .contains("version-one corporate-action payload")
+                .contains("declared compatibility break")
+                .contains("Republish this action in the current format");
+        assertThat(r.detail()).as("not the forgotten-field message")
+                .doesNotContain("never stated");
+        assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
+                .isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void aCurrentMessageMissingOneCurrencyIsStillToldWhichFieldItForgot() {
+        // The declared break must not swallow ordinary publisher errors: a message carrying the
+        // amounts and two of three currencies is current, and gets the field-naming receipt.
+        PositionManager m = managerWithPosition(100, "10");
+        assertThat(m.accept(denominated("USD", "USD", null)).detail())
+                .contains("no cashCurrency")
+                .doesNotContain("version-one");
+    }
+
+    @Test
     void anOldPayloadStillCannotSmuggleAnUnexplainedNetAmount() {
         // Absence meaning zero must not become a hole: a non-zero net with absent gross and
         // withholding fails the equality check rather than booking cash from nowhere.
         PositionManager m = managerWithPosition(100, "10");
         CorpAction suspicious = new CorpAction(EQ.key(), 1_200L, "ca-1", "CA-1", null, "ACME",
                                                "alpha", "book1", "ibkr", "cash from nowhere",
-                                               1L, 1L, 0L, new BigDecimal("500"), "USD",
-                                               null, null);
+                                               1L, 1L, 0L, new BigDecimal("500"),
+                                               "USD", "USD", "USD", null, null);
 
         assertThat(m.accept(suspicious).kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
         assertThat(m.trackerFor(EQ).orElseThrow().cumulativeIncome())
