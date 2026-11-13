@@ -11,12 +11,20 @@
  */
 package com.inventzia.pulse.finance.manager;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import com.inventzia.pulse.beacon.core.AbstractActor;
+import com.inventzia.pulse.beacon.core.ComponentReporter;
 import com.inventzia.pulse.beacon.core.GatewayStatus;
 import com.inventzia.pulse.beacon.core.MultiClientEngine;
+import com.inventzia.pulse.beacon.core.RunInfo;
+import com.inventzia.pulse.beacon.core.Slf4jReporter;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.beacon.core.examples.RunUtils;
 import com.inventzia.pulse.beacon.core.gateway.periodic.HeartBeatGateway;
+import com.inventzia.pulse.beacon.core.run.RunLayout;
+import com.inventzia.pulse.beacon.core.run.RunRecording;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
@@ -28,28 +36,54 @@ import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * The end-to-end scenario as a program rather than a test: run it and read what happened.
+ * The end-to-end position-manager scenario as a recorded pulse-beacon run.
  *
- * <p>A deliberate copy of {@code PositionManagerActorEngineTest#oneRunExercisesEveryPathAndSurvives
- * ARestart}, not a refactoring of it. The test's job is to fail when behaviour changes, so it
- * states expectations and says nothing when they hold; this one's job is to show the sequence, so
- * it narrates every offer, publication and refusal as it happens and prints the accounting at the
- * end. Sharing a fixture between the two would make the test's failure messages depend on code
- * that exists for reading, which is how a diagnostic ends up dictating a contract.
+ * <p>The same flow as {@code PositionManagerActorEngineTest#oneRunExercisesEveryPathAndSurvives
+ * ARestart}, assembled the way a pulse-beacon application is assembled and producing the standard
+ * run output: {@code $PULSE_OUTPUT/<tier>/<app>/<runId>/} holding {@code run.json},
+ * {@code events.jsonl} and {@code console.log}, with the finance run's own two artifacts beside
+ * them. The application name is this class's simple name, so every run of it lands under one
+ * folder; the run id is {@link RunLayout#newRunId()}, as for any other beacon run, because a run
+ * id has to be unique per run and a class name is not.
  *
- * <p>It lives beside the test, in test sources, because it is the same scenario and belongs next to
- * it. Surefire's default includes are {@code *Test}, {@code Test*}, {@code *Tests} and
- * {@code *TestCase}, and this pom does not override them, so the name keeps it out of the test run:
- * {@code mvn test} compiles this class and never executes it.
+ * <p>A deliberate copy of the test rather than a refactoring of it. The test's job is to fail when
+ * behaviour changes, so it states expectations and stays silent while they hold; this one's job is
+ * to show the sequence and leave a recording behind. Sharing a fixture would make the test's
+ * failure messages depend on code that exists for reading.
+ *
+ * <h2>What is recorded</h2>
+ *
+ * <p>Every route is tapped, the engine's own status topic included, so {@code events.jsonl} holds
+ * the inputs, the published positions and the lifecycle in one ordered stream. That is possible
+ * because beacon's one-to-one routing counts subscriber <em>sinks</em>, and an actor is not a sink:
+ * the manager and the in-process subscriber coexist with the recorder on the same routes. Keeping
+ * that subscriber is what lets the run cross-check its own recording, by comparing the positions
+ * read back out of {@code events.jsonl} against the ones a live subscriber actually received.
+ *
+ * <h2>Where the journal lives, and why it does not start in the run directory</h2>
+ *
+ * <p>The checkpoint is written into the run directory, and the journal is copied in beside it once
+ * the run is over. The journal cannot simply start there: the manager needs it attached before the
+ * first event, the run directory does not exist until the engine initialises and reports its
+ * operating mode, and {@code RunLayout.createRun} requires a <em>fresh</em> directory, so
+ * pre-creating one to stage a journal in would make the run refuse to start. It therefore begins in
+ * a staging directory and is moved in afterwards.
+ *
+ * <p>It lives in test sources, beside the test it mirrors. Surefire's default includes are
+ * {@code *Test}, {@code Test*}, {@code *Tests} and {@code *TestCase}, and this pom does not
+ * override them, so the name keeps it out of the test run: {@code mvn test} compiles this class and
+ * never executes it.
  *
  * <p>Run it with:
  * <pre>
@@ -57,71 +91,174 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   mvn -q -f core/java/pom.xml dependency:build-classpath \
  *       -Dmdep.includeScope=test -Dmdep.outputFile=/tmp/cp.txt
  *   java -cp "core/java/target/test-classes:core/java/target/classes:$(cat /tmp/cp.txt)" \
- *       com.inventzia.pulse.finance.manager.PositionManagerActorEngineRun
+ *       com.inventzia.pulse.finance.manager.PositionManagerActorEngineRun [outputRoot]
  * </pre>
  *
- * <p>Exits 0 when the run reproduced what it should and 1 when it did not, so it is usable as a
- * smoke check, but the exit code is the lesser half: the output is the point.
+ * <p>Exits 0 when the run reproduced every expected state and 1 when it did not, so it is usable as
+ * a smoke check; the recording and the narration are the point.
  */
 public final class PositionManagerActorEngineRun {
 
-    private PositionManagerActorEngineRun() {
-    }
+    // ------------------------------------------------------------------
+    // Generic definitions
+    // ------------------------------------------------------------------
 
+    /** The application name: this class, so every run of it collects under one folder. */
+    private static final String APP = PositionManagerActorEngineRun.class.getSimpleName();
+
+    private static final ComponentReporter LOG =
+            new ComponentReporter("position-manager-run", Slf4jReporter.shared());
+
+    /** A window entirely in the past, so the engine selects COMPRESSED_TIME and the run replays. */
     private static final long START = 1_000L;
     private static final long END = 100_000L;
     private static final long FIRST_BEAT = 2_000L;
     private static final long BEAT_PERIOD = 5_000L;
 
-    private static final Topic<HeartBeat> BEATS = new Topic<>("beats", HeartBeat.class);
-    private static final Topic<Instrument> INSTRUMENTS = new Topic<>("instruments", Instrument.class);
-    private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
-    private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
-    private static final Topic<CorpAction> ACTIONS = new Topic<>("actions", CorpAction.class);
-    private static final Topic<Quote> QUOTES = new Topic<>("quotes", Quote.class);
+    private static final String INSTRUMENT = "CL";
+    private static final AccountingIdentity ALPHA =
+            new AccountingIdentity("alpha", "book1", INSTRUMENT);
 
-    private static final AccountingIdentity ALPHA = new AccountingIdentity("alpha", "book1", "CL");
+    private static final ObjectMapper JSON = new ObjectMapper();
 
-    /** Collected as the run proceeds, so a failure is readable in the order it happened. */
+    /** Collected as the run proceeds, so a failure reads in the order it happened. */
     private static final List<String> problems = new ArrayList<>();
 
+    private PositionManagerActorEngineRun() {
+    }
+
     public static void main(String[] args) throws Exception {
-        Path dir = Files.createTempDirectory("position-manager-run");
-        System.out.println("working directory: " + dir);
-        System.out.println();
+        // An explicit root beats $PULSE_OUTPUT, which beats ~/.pulse/runs. Passing it as an
+        // argument is usually easier than adding an environment variable to an IDE launch config.
+        Path root = args.length > 0 && !args[0].isBlank() ? Path.of(args[0].trim()) : null;
 
-        MultiClientEngine engine = new MultiClientEngine("engine", START, END);
-        HeartBeatGateway beat = new HeartBeatGateway("beat", BEATS, "B", BEAT_PERIOD, FIRST_BEAT,
-                                                     START, END);
-        Scenario source = new Scenario("source");
-        PositionManager m = new PositionManager();
-        EventJournal journal = new EventJournal(dir.resolve("run.jsonl"));
-        m.attachJournal(journal);
-        Narrating manager = new Narrating("positions", m, POSITIONS);
-        Capturer capturer = new Capturer("capturer");
+        // ------------------------------------------------------------------
+        // Topics
+        // ------------------------------------------------------------------
+        Topic<HeartBeat> beats = new Topic<>("beats", HeartBeat.class);
+        Topic<Instrument> instruments = new Topic<>("reference.instruments", Instrument.class);
+        Topic<Execution> fills = new Topic<>("orderflow.fills", Execution.class);
+        Topic<CorpAction> actions = new Topic<>("orderflow.actions", CorpAction.class);
+        Topic<Quote> quotes = new Topic<>("marketdata.quotes", Quote.class);
+        Topic<Position> positions = new Topic<>("finance.positions", Position.class);
 
-        engine.registerPublisher(beat, BEATS, List.of("B"));
-        engine.registerActor(source, Map.of(BEATS, List.of("B")),
-                             Map.of(INSTRUMENTS, List.of("CL"),
-                                    FILLS, List.of(ALPHA.key()),
-                                    ACTIONS, List.of(ALPHA.key()),
-                                    QUOTES, List.of("CL")));
-        engine.registerActor(manager,
-                             Map.of(INSTRUMENTS, List.of("CL"),
-                                    FILLS, List.of(ALPHA.key()),
-                                    ACTIONS, List.of(ALPHA.key()),
-                                    QUOTES, List.of("CL")),
-                             Map.of(POSITIONS, List.of(ALPHA.key())), true);
-        engine.registerActor(capturer, Map.of(POSITIONS, List.of(ALPHA.key())), Map.of());
+        // ------------------------------------------------------------------
+        // Engine
+        // ------------------------------------------------------------------
+        MultiClientEngine engine = new MultiClientEngine("Engine", START, END);
 
-        banner("the run");
-        Thread engineThread = new Thread(engine, "engine");
-        engineThread.start();
-        RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
-        new Thread(beat, "beat").start();
-        engineThread.join(20_000);
-        System.out.println("engine finished in status " + engine.status());
+        // ------------------------------------------------------------------
+        // Gateways and clients
+        // ------------------------------------------------------------------
+        HeartBeatGateway beater = new HeartBeatGateway(
+                "Beater", beats, "B", BEAT_PERIOD, FIRST_BEAT, START, END);
 
+        Scenario source = new Scenario("Scenario", instruments, fills, actions, quotes);
+
+        // The journal starts in a staging directory: the run directory does not exist yet, and it
+        // must be fresh when the engine initialises. It is moved into the run afterwards.
+        Path staging = Files.createTempDirectory("position-manager-journal");
+        PositionManager manager = new PositionManager();
+        EventJournal journal = new EventJournal(staging.resolve("journal.jsonl"));
+        manager.attachJournal(journal);
+        Narrating positionManager = new Narrating("PositionManager", manager, positions);
+
+        Capturer subscriber = new Capturer("Subscriber");
+
+        // ------------------------------------------------------------------
+        // Registrations
+        // ------------------------------------------------------------------
+        engine.registerPublisher(beater, beats, List.of("B"));
+
+        engine.registerActor(source,
+                Map.of(beats, List.of("B")),
+                Map.of(instruments, List.of(INSTRUMENT),
+                       fills, List.of(ALPHA.key()),
+                       actions, List.of(ALPHA.key()),
+                       quotes, List.of(INSTRUMENT)));
+
+        // High priority: the manager must book before anything downstream of it runs.
+        engine.registerActor(positionManager,
+                Map.of(instruments, List.of(INSTRUMENT),
+                       fills, List.of(ALPHA.key()),
+                       actions, List.of(ALPHA.key()),
+                       quotes, List.of(INSTRUMENT)),
+                Map.of(positions, List.of(ALPHA.key())),
+                true);
+
+        engine.registerActor(subscriber, Map.of(positions, List.of(ALPHA.key())), Map.of());
+
+        // ------------------------------------------------------------------
+        // The run
+        // ------------------------------------------------------------------
+        RunInfo info;
+        RunLayout.RunPaths paths;
+        try (RunRecording run = RunRecording.start(APP, engine, START, END,
+                "engine:" + engine.name(), 1 << 16, root)) {
+
+            // Every route, so the recording holds the inputs and the published positions alike.
+            // The recorder is the only subscriber *sink* on each; the manager and the subscriber
+            // are actors, not sinks, so they do not contend for these routes (Stage A).
+            run.recordRoute(engine, instruments, List.of(INSTRUMENT));
+            run.recordRoute(engine, fills, List.of(ALPHA.key()));
+            run.recordRoute(engine, actions, List.of(ALPHA.key()));
+            run.recordRoute(engine, quotes, List.of(INSTRUMENT));
+            run.recordRoute(engine, positions, List.of(ALPHA.key()));
+
+            // The run's own lifecycle, in the same stream as its data.
+            run.recordStatus(engine, beater);
+
+            // Run-scoped threads, so what these log lands in this run's console.log.
+            Thread engineThread = run.scoped(engine, "engine");
+            engineThread.start();
+            RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
+
+            paths = run.paths();
+            System.out.println("run output: " + (paths == null ? "(not created)" : paths.dir()));
+
+            banner("the run");
+            Thread beaterThread = run.scoped(beater, "Beater");
+            beaterThread.start();
+
+            engineThread.join(20_000);
+            beaterThread.join(5_000);
+
+            info = engine.runInfo();
+            LOG.info("mode=" + info.mode()
+                    + " window=[" + info.startTime() + ".." + info.endTime() + "]"
+                    + " typeFingerprint=" + info.typeFingerprint()
+                    + " providers=" + info.providerIds()
+                    + " status=" + engine.status());
+        }
+
+        // ------------------------------------------------------------------
+        // What the run produced
+        // ------------------------------------------------------------------
+        check("the engine completed", engine.status() == GatewayStatus.COMPLETE);
+        report(manager, positionManager, subscriber);
+        restart(manager, journal, staging, paths);
+        recording(paths, subscriber);
+
+        banner("result");
+        if (paths != null) {
+            System.out.println("  run directory " + paths.dir());
+            try (var listing = Files.list(paths.dir())) {
+                listing.sorted().forEach(f -> System.out.println("    " + f.getFileName()));
+            }
+        }
+        if (problems.isEmpty()) {
+            System.out.println("  the run reproduced every expected state");
+            System.exit(0);
+        }
+        problems.forEach(p -> System.out.println("  WRONG: " + p));
+        System.exit(1);
+    }
+
+    // ------------------------------------------------------------------
+    // Reporting
+    // ------------------------------------------------------------------
+
+    private static void report(PositionManager m, Narrating actor, Capturer subscriber) {
         banner("the accounting");
         PositionTracker t = m.trackerFor(ALPHA).orElseThrow();
         System.out.println("  position           " + t.signedPosition()
@@ -136,24 +273,23 @@ public final class PositionManagerActorEngineRun {
         check("income is 100", t.cumulativeIncome().compareTo(new BigDecimal("100")) == 0);
         check("withholding is 15", t.cumulativeWithholding().compareTo(new BigDecimal("15")) == 0);
         check("cash is -765", t.cash().compareTo(new BigDecimal("-765")) == 0);
-        check("the identity holds",
-              t.reconciliationDiscrepancy(BigDecimal.ZERO).signum() == 0);
+        check("the identity holds", t.reconciliationDiscrepancy(BigDecimal.ZERO).signum() == 0);
 
         banner("valuation");
-        System.out.println("  valuation floor    " + m.valuationFloorFor("CL").orElse(null)
+        System.out.println("  valuation floor    " + m.valuationFloorFor(INSTRUMENT).orElse(null)
                            + "   (the split's event time; quotes at or before it are refused)");
-        System.out.println("  quotes accepted    " + manager.markAcceptedCount());
-        System.out.println("  quotes refused     " + manager.markRejectedCount()
+        System.out.println("  quotes accepted    " + actor.markAcceptedCount());
+        System.out.println("  quotes refused     " + actor.markRejectedCount()
                            + "       (the one priced in pre-split units)");
         System.out.println("  mark in force      "
-                           + m.markFor("CL").map(mk -> mk.price().toPlainString()).orElse("none")
+                           + m.markFor(INSTRUMENT).map(mk -> mk.price().toPlainString())
+                                   .orElse("none")
                            + "      (mid of the post-split 30 / 32)");
         check("the floor is the split's event time",
-              m.valuationFloorFor("CL").orElse(-1L) == Scenario.splitAt);
-        check("exactly one quote was refused", manager.markRejectedCount() == 1);
-        check("the mark is 31",
-              m.markFor("CL").map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0)
-                      .orElse(false));
+              m.valuationFloorFor(INSTRUMENT).orElse(-1L) == Scenario.splitAt);
+        check("exactly one quote was refused", actor.markRejectedCount() == 1);
+        check("the mark is 31", m.markFor(INSTRUMENT)
+                .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
 
         banner("quarantine");
         for (Quarantine.Entry e : m.quarantine().held()) {
@@ -164,70 +300,125 @@ public final class PositionManagerActorEngineRun {
               && m.quarantine().held().get(0).eventId().equals("ca-eur"));
 
         banner("what is owed");
-        System.out.println("  publication failures " + manager.publishFailureCount()
+        System.out.println("  publication failures " + actor.publishFailureCount()
                            + "     (the distribution's first attempt)");
-        System.out.println("  still unpublished    " + manager.unpublished().size());
+        System.out.println("  still unpublished    " + actor.unpublished().size());
         System.out.println("  booked, unpublished  " + m.bookedButUnpublished().size());
         System.out.println("  unannounced updates  " + m.unannouncedUpdates().size());
-        check("the failed publication was repaired", manager.publishFailureCount() == 1
-              && manager.unpublished().isEmpty());
-        check("nothing is owed", m.bookedButUnpublished().isEmpty()
-              && m.unannouncedUpdates().isEmpty());
+        check("the failed publication was repaired",
+              actor.publishFailureCount() == 1 && actor.unpublished().isEmpty());
+        check("nothing is owed",
+              m.bookedButUnpublished().isEmpty() && m.unannouncedUpdates().isEmpty());
 
-        banner("the published sequence, as a subscriber saw it");
-        for (Position p : capturer.received) {
+        banner("the published sequence, as the subscriber saw it");
+        for (Position p : subscriber.received) {
             System.out.printf("  t=%-6d %-8s %4d units  vwap %-14s key %s%n",
                               p.positionTime(), p.positionPoint(), p.signedPosition(),
                               p.positionVwap().toPlainString(), p.getDatumKey());
         }
         check("the sequence is 10, 17, 17, 34",
-              capturer.received.stream().map(Position::signedPosition).toList()
+              subscriber.received.stream().map(Position::signedPosition).toList()
                       .equals(List.of(10L, 17L, 17L, 34L)));
         check("the points are ID_TRD, ID_TRD, CACT, CACT",
-              capturer.received.stream().map(Position::positionPoint).toList()
+              subscriber.received.stream().map(Position::positionPoint).toList()
                       .equals(List.of("ID_TRD", "ID_TRD", "CACT", "CACT")));
         check("every one routed on the accounting identity",
-              capturer.routedKeys.stream().allMatch(k -> k.equals(ALPHA.key())));
+              subscriber.routedKeys.stream().allMatch(k -> k.equals(ALPHA.key())));
+    }
 
+    /** Checkpoint into the run directory, bring the journal in beside it, and restore from both. */
+    private static void restart(PositionManager m, EventJournal journal, Path staging,
+                                RunLayout.RunPaths paths) throws IOException {
         banner("the restart");
-        PositionSnapshot before = t.snapshot();
-        Path file = dir.resolve("manager.json");
-        m.checkpoint().writeTo(file);
+        Path home = paths == null ? staging : paths.dir();
+        Path checkpoint = home.resolve("manager-checkpoint.json");
+        PositionSnapshot before = m.trackerFor(ALPHA).orElseThrow().snapshot();
+        m.checkpoint().writeTo(checkpoint);
         journal.close();
+
+        Path journalFile = home.resolve("manager-journal.jsonl");
+        Files.copy(staging.resolve("journal.jsonl"), journalFile,
+                   StandardCopyOption.REPLACE_EXISTING);
+
         PositionManager restored = PositionManager.restore(
-                ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("run.jsonl")));
+                ManagerCheckpoint.readFrom(checkpoint), new EventJournal(journalFile));
         PositionSnapshot after = restored.trackerFor(ALPHA).orElseThrow().snapshot();
 
-        System.out.println("  before  " + before);
-        System.out.println("  after   " + after);
-        System.out.println("  floor   " + restored.valuationFloorFor("CL").orElse(null));
-        System.out.println("  mark    "
-                           + restored.markFor("CL").map(mk -> mk.price().toPlainString())
+        System.out.println("  checkpoint " + checkpoint.getFileName());
+        System.out.println("  journal    " + journalFile.getFileName()
+                           + "   (" + Files.readAllLines(journalFile).size() + " lines)");
+        System.out.println("  before     " + before);
+        System.out.println("  after      " + after);
+        System.out.println("  floor      " + restored.valuationFloorFor(INSTRUMENT).orElse(null));
+        System.out.println("  mark       "
+                           + restored.markFor(INSTRUMENT).map(mk -> mk.price().toPlainString())
                                    .orElse("none"));
-        System.out.println("  held    " + restored.quarantine().held().size());
+        System.out.println("  held       " + restored.quarantine().held().size());
         check("every accumulator survived, not just the quantity", after.equals(before));
-        check("the floor survived", restored.valuationFloorFor("CL").orElse(-1L)
-              == Scenario.splitAt);
-        check("the mark survived",
-              restored.markFor("CL").map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0)
-                      .orElse(false));
+        check("the floor survived",
+              restored.valuationFloorFor(INSTRUMENT).orElse(-1L) == Scenario.splitAt);
+        check("the mark survived", restored.markFor(INSTRUMENT)
+                .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
         check("the quarantined action survived", restored.quarantine().held().size() == 1);
         check("nothing came back owed", restored.unannouncedUpdates().isEmpty()
               && restored.bookedButUnpublished().isEmpty());
+    }
 
-        banner("result");
-        if (problems.isEmpty()) {
-            System.out.println("  the run reproduced every expected state");
-            System.exit(0);
+    /**
+     * Read the recording back and check it against what the live subscriber saw.
+     *
+     * <p>The reason to keep both: a recording that agrees with the subscriber is evidence the run
+     * recorded what happened, where either one alone is only evidence about itself.
+     */
+    private static void recording(RunLayout.RunPaths paths, Capturer subscriber) throws IOException {
+        banner("the recording");
+        if (paths == null) {
+            check("a run directory was created", false);
+            return;
         }
-        problems.forEach(p -> System.out.println("  WRONG: " + p));
-        System.exit(1);
+        List<String> lines = Files.readAllLines(paths.events());
+        List<Long> recordedPositions = new ArrayList<>();
+        int events = 0;
+        int statusEvents = 0;
+        String mode = "?";
+        for (String line : lines) {
+            JsonNode n = JSON.readTree(line);
+            switch (n.path("kind").asText()) {
+                case "header" -> mode = n.path("operatingMode").asText();
+                case "event" -> {
+                    events++;
+                    String topic = n.path("topic").asText();
+                    if (topic.equals("finance.positions")) {
+                        recordedPositions.add(n.path("payload").path("signedPosition").asLong());
+                    } else if (topic.startsWith("engine.")) {
+                        statusEvents++;
+                    }
+                }
+                default -> { }
+            }
+        }
+        System.out.println("  " + paths.events().getFileName() + "  " + lines.size()
+                           + " lines, " + events + " events, mode " + mode);
+        System.out.println("  status events        " + statusEvents);
+        System.out.println("  recorded positions   " + recordedPositions);
+        System.out.println("  manifest             " + paths.manifest().getFileName()
+                           + "  runStatus "
+                           + JSON.readTree(paths.manifest().toFile()).path("runStatus").asText());
+        System.out.println("  console              " + paths.console().getFileName() + "  "
+                           + Files.readAllLines(paths.console()).size() + " lines");
+        check("the run replayed in compressed time", mode.equals("COMPRESSED_TIME"));
+        check("the recording holds the published positions the subscriber saw",
+              recordedPositions.equals(
+                      subscriber.received.stream().map(Position::signedPosition).toList()));
+        check("the recording holds the inputs too", events > recordedPositions.size());
+        check("the manifest was finalized as completed",
+              JSON.readTree(paths.manifest().toFile()).path("runStatus").asText()
+                      .equals("completed"));
     }
 
     private static void banner(String title) {
         System.out.println();
-        System.out.println("== " + title + " "
-                           + "=".repeat(Math.max(0, 70 - title.length())));
+        System.out.println("== " + title + " " + "=".repeat(Math.max(0, 70 - title.length())));
     }
 
     private static void check(String what, boolean held) {
@@ -235,12 +426,16 @@ public final class PositionManagerActorEngineRun {
         if (!held) problems.add(what);
     }
 
+    // ------------------------------------------------------------------
+    // Clients
+    // ------------------------------------------------------------------
+
     /**
      * The manager, narrating each offer's outcome, and failing one publication on purpose.
      *
      * <p>The failure is arranged on the distribution because another event follows it within that
      * same tick: the bus refuses a publish stamped before the current simulation time, so a
-     * republication is only possible while the tick that carries the update is still current.
+     * republication is only possible while the tick carrying the update is still current.
      */
     private static final class Narrating extends PositionManagerActor {
         private boolean failed;
@@ -255,13 +450,13 @@ public final class PositionManagerActorEngineRun {
                                    + " unpublished update(s) on the live bus");
                 republishUnpublished();
             }
-            System.out.printf("  t=%-6d offer  %-10s %s%n", payload.getDatumTime(),
+            System.out.printf("  t=%-6d offer  %-22s %s%n", payload.getDatumTime(),
                               topic.name(), describe(payload));
 
             // A quote's outcome has no reporting hook: it returns a MarkResult, and nothing on the
-            // actor surfaces one. Reading the counters either side of the call is enough to
-            // narrate it, and is better than adding a seam to the production class for the sake
-            // of a diagnostic - that is how a diagnostic ends up shaping a contract.
+            // actor surfaces one. Reading the counters either side of the call narrates it, and is
+            // better than adding a seam to the production class for a diagnostic's sake, which is
+            // how a diagnostic ends up shaping a contract.
             long acceptedBefore = markAcceptedCount();
             long refusedBefore = markRejectedCount();
             long supersededBefore = markSupersededCount();
@@ -327,10 +522,21 @@ public final class PositionManagerActorEngineRun {
      * floor, so it is refused as pre-split pricing without needing to be backdated.
      */
     private static final class Scenario extends AbstractActor {
+        private final Topic<Instrument> instruments;
+        private final Topic<Execution> fills;
+        private final Topic<CorpAction> actions;
+        private final Topic<Quote> quotes;
         private int step;
         static volatile long splitAt;
 
-        Scenario(String name) { super(name); }
+        Scenario(String name, Topic<Instrument> instruments, Topic<Execution> fills,
+                 Topic<CorpAction> actions, Topic<Quote> quotes) {
+            super(name);
+            this.instruments = instruments;
+            this.fills = fills;
+            this.actions = actions;
+            this.quotes = quotes;
+        }
 
         @Override
         public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
@@ -338,57 +544,57 @@ public final class PositionManagerActorEngineRun {
             switch (step++) {
                 case 0 -> {
                     System.out.println("-- two fills, then the instrument they were waiting for");
-                    publish(FILLS, fill("f1", 10L, "50", t));
-                    publish(FILLS, fill("f2", 7L, "50", t));
-                    publish(INSTRUMENTS, instrument(t));
+                    publish(fills, fill("f1", 10L, "50", t));
+                    publish(fills, fill("f2", 7L, "50", t));
+                    publish(instruments, instrument(t));
                 }
                 case 1 -> {
                     System.out.println("-- a distribution in the wrong currency, then a good one, "
                                        + "then a quote");
-                    publish(ACTIONS, distribution("ca-eur", t, "EUR", "100", "0", "100"));
-                    publish(ACTIONS, distribution("ca-usd", t, "USD", "100", "15", "85"));
-                    publish(QUOTES, quote(t, "60", "62"));
+                    publish(actions, distribution("ca-eur", t, "EUR", "100", "0", "100"));
+                    publish(actions, distribution("ca-usd", t, "USD", "100", "15", "85"));
+                    publish(quotes, quote(t, "60", "62"));
                 }
                 case 2 -> {
-                    System.out.println("-- a 2-for-1 split, then a quote still priced in old units");
+                    System.out.println("-- a 2-for-1 split, then a quote still in the old units");
                     splitAt = t;
-                    publish(ACTIONS, split("ca-split", t));
-                    publish(QUOTES, quote(t, "60", "62"));
+                    publish(actions, split("ca-split", t));
+                    publish(quotes, quote(t, "60", "62"));
                 }
                 case 3 -> {
                     System.out.println("-- a post-split quote, which is eligible");
-                    publish(QUOTES, quote(t, "30", "32"));
+                    publish(quotes, quote(t, "30", "32"));
                 }
                 default -> { }
             }
         }
 
         private static Execution fill(String eventId, long qty, String price, long t) {
-            return new Execution(ALPHA.key(), t, eventId, "CL", "alpha", "book1", "ibkr",
+            return new Execution(ALPHA.key(), t, eventId, INSTRUMENT, "alpha", "book1", "ibkr",
                                  "BUY", qty, new BigDecimal(price), "USD", "v-" + eventId,
                                  null, null, null, null, null, null, null, null, null);
         }
 
         private static Instrument instrument(long t) {
-            return new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+            return new Instrument(INSTRUMENT, t, "FUT", "USD", BigDecimal.ONE, 0,
                                   2, "NYMEX", null, "Energy", "Crude", "WTI");
         }
 
         private static Quote quote(long t, String bid, String ask) {
-            return new Quote("CL", t, "feed", "USD", new BigDecimal(bid), new BigDecimal(ask),
-                             null, null, null);
+            return new Quote(INSTRUMENT, t, "feed", "USD", new BigDecimal(bid),
+                             new BigDecimal(ask), null, null, null);
         }
 
         private static CorpAction distribution(String eventId, long t, String ccy,
                                                String gross, String withheld, String net) {
-            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, "CL",
+            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, INSTRUMENT,
                                   "alpha", "book1", "ibkr", "cash distribution",
                                   1L, 1L, 0L, new BigDecimal(net), ccy, ccy, ccy,
                                   new BigDecimal(gross), new BigDecimal(withheld));
         }
 
         private static CorpAction split(String eventId, long t) {
-            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, "CL",
+            return new CorpAction(ALPHA.key(), t, eventId, "CA-" + eventId, null, INSTRUMENT,
                                   "alpha", "book1", "ibkr", "2-for-1 split",
                                   1L, 2L, 0L, BigDecimal.ZERO, null, null, null, null, null);
         }
