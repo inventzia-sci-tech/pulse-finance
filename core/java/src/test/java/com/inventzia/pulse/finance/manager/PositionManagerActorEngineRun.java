@@ -41,6 +41,7 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -109,10 +110,22 @@ public final class PositionManagerActorEngineRun {
     private static final ComponentReporter LOG =
             new ComponentReporter("position-manager-run", Slf4jReporter.shared());
 
-    /** A window entirely in the past, so the engine selects COMPRESSED_TIME and the run replays. */
-    private static final long START = 1_000L;
-    private static final long END = 100_000L;
-    private static final long FIRST_BEAT = 2_000L;
+    /**
+     * A window entirely in the past, so the engine selects COMPRESSED_TIME and the run replays.
+     *
+     * <p>A real trading session rather than a few thousand millis past the epoch. The unit test
+     * this mirrors uses a window starting at 1,000, which is right there: the numbers are
+     * arbitrary, small enough to read, and nothing renders them. Here they are recorded and read
+     * back as dates, and an epoch-relative window shows up in the viewer as 1970 beside the
+     * wall-clock-stamped lifecycle events of the actual run, which reads as corruption rather
+     * than as the two clocks it is. Parsed from an instant rather than written as a literal so
+     * the date is legible in the source, and fixed rather than relative to today so two runs of
+     * this class produce comparable recordings.
+     */
+    private static final long START =
+            Instant.parse("2026-03-02T14:30:00Z").toEpochMilli();   // a Monday, at the open
+    private static final long END = START + 99_000L;
+    private static final long FIRST_BEAT = START + 2_000L;
     private static final long BEAT_PERIOD = 5_000L;
 
     private static final String INSTRUMENT = "CL";
