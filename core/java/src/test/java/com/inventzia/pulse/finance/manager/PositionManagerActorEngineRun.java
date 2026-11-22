@@ -31,6 +31,7 @@ import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
@@ -154,6 +155,7 @@ public final class PositionManagerActorEngineRun {
         Topic<CorpAction> actions = new Topic<>("orderflow.actions", CorpAction.class);
         Topic<Quote> quotes = new Topic<>("marketdata.quotes", Quote.class);
         Topic<Position> positions = new Topic<>("finance.positions", Position.class);
+        Topic<EventOutcome> outcomes = new Topic<>("finance.outcomes", EventOutcome.class);
 
         // ------------------------------------------------------------------
         // Engine
@@ -174,7 +176,7 @@ public final class PositionManagerActorEngineRun {
         PositionManager manager = new PositionManager();
         EventJournal journal = new EventJournal(staging.resolve("journal.jsonl"));
         manager.attachJournal(journal);
-        Narrating positionManager = new Narrating("PositionManager", manager, positions);
+        Narrating positionManager = new Narrating("PositionManager", manager, positions, outcomes);
 
         Capturer subscriber = new Capturer("Subscriber");
 
@@ -196,7 +198,8 @@ public final class PositionManagerActorEngineRun {
                        fills, List.of(ALPHA.key()),
                        actions, List.of(ALPHA.key()),
                        quotes, List.of(INSTRUMENT)),
-                Map.of(positions, List.of(ALPHA.key())),
+                Map.of(positions, List.of(ALPHA.key()),
+                       outcomes, List.of("PositionManager")),
                 true);
 
         engine.registerActor(subscriber, Map.of(positions, List.of(ALPHA.key())), Map.of());
@@ -217,6 +220,9 @@ public final class PositionManagerActorEngineRun {
             run.recordRoute(engine, actions, List.of(ALPHA.key()));
             run.recordRoute(engine, quotes, List.of(INSTRUMENT));
             run.recordRoute(engine, positions, List.of(ALPHA.key()));
+            // The manager's own lifecycle, for the same reason the engine's is recorded: what it
+            // declined to do travels no position, so without this it is in the log alone.
+            run.recordRoute(engine, outcomes, List.of("PositionManager"));
 
             // The run's own lifecycle, in the same stream as its data.
             run.recordStatus(engine, beater);
@@ -453,7 +459,10 @@ public final class PositionManagerActorEngineRun {
     private static final class Narrating extends PositionManagerActor {
         private boolean failed;
 
-        Narrating(String name, PositionManager m, Topic<Position> topic) { super(name, m, topic); }
+        Narrating(String name, PositionManager m, Topic<Position> topic,
+                  Topic<EventOutcome> outcomes) {
+            super(name, m, topic, null, outcomes);
+        }
 
         @Override
         public <P extends Datum> void onEvent(Topic<P> topic, P payload) {

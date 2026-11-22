@@ -19,6 +19,7 @@ import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.Position;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
+import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
@@ -77,6 +78,18 @@ public class PositionManagerActor extends AbstractActor {
     private final PositionManager manager;
     private final Topic<Position> positionTopic;        // nullable: publication is optional
     private final Topic<PositionState> stateTopic;      // nullable, independently of the above
+    private final Topic<EventOutcome> outcomeTopic;     // nullable: reporting is optional too
+
+    /**
+     * The dispatch time of whatever is being handled, which is "now" as far as the bus is
+     * concerned.
+     *
+     * <p>An outcome is a fact about the present, not about the event it concerns: a fill held on
+     * Monday and released on Tuesday is released on Tuesday. It is also what keeps the report
+     * publishable at all, since the bus refuses an event stamped before the current simulation
+     * time, and the held event's own time is exactly that.
+     */
+    private long dispatchTime;
 
     private long applied;
     private long duplicates;
@@ -104,14 +117,29 @@ public class PositionManagerActor extends AbstractActor {
      */
     public PositionManagerActor(String name, PositionManager manager,
                                 Topic<Position> positionTopic, Topic<PositionState> stateTopic) {
+        this(name, manager, positionTopic, stateTopic, null);
+    }
+
+    /**
+     * @param outcomeTopic where to report what the manager did with events that produced no
+     *                     position -- held, released, refused, or booked and not published -- or
+     *                     {@code null} to leave those to the log. See {@link EventOutcome}: a
+     *                     recording holds what travelled the bus, and everything the manager
+     *                     declines to do travels nothing
+     */
+    public PositionManagerActor(String name, PositionManager manager,
+                                Topic<Position> positionTopic, Topic<PositionState> stateTopic,
+                                Topic<EventOutcome> outcomeTopic) {
         super(name);
         this.manager = Objects.requireNonNull(manager, "manager");
         this.positionTopic = positionTopic;
         this.stateTopic = stateTopic;
+        this.outcomeTopic = outcomeTopic;
     }
 
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+        dispatchTime = payload.getDatumTime();
         if (payload instanceof Execution e) {
             record(publishIfApplied(e.eventId(), manager.accept(e)), topic, payload);
         } else if (payload instanceof Cost c) {
@@ -137,6 +165,7 @@ public class PositionManagerActor extends AbstractActor {
                     log.warn(name() + ": rejected a quote for " + q.instrumentId() + " on '"
                             + topic.name() + "': " + r.detail()
                             + ". Not retained: the next quote supersedes it.");
+                    report(Outcomes.QUOTE_REFUSED, r.detail(), q);
                 }
             }
         } else if (payload instanceof Instrument i) {
@@ -160,10 +189,11 @@ public class PositionManagerActor extends AbstractActor {
             }
         } else {
             unhandled++;
-            log.warn(name() + ": no handler for payload type "
-                    + payload.getClass().getName() + " on topic '" + topic.name()
-                    + "'. A subscription nobody handles looks like a quiet feed, so it is "
-                    + "reported rather than ignored.");
+            String why = "no handler for payload type " + payload.getClass().getName()
+                    + " on topic '" + topic.name() + "'. A subscription nobody handles looks "
+                    + "like a quiet feed, so it is reported rather than ignored.";
+            log.warn(name() + ": " + why);
+            report(Outcomes.UNHANDLED, why, payload);
         }
     }
 
@@ -213,7 +243,13 @@ public class PositionManagerActor extends AbstractActor {
      */
     private void announce(IngestionResult released) {
         if (released.update() != null) {
-            publishUpdate(released.update());
+            // Reported before the position goes out, so the stream reads in the order the facts
+            // happened: this event was being held, and here is the point it produced.
+            PositionUpdate u = released.update();
+            report(Outcomes.RELEASED,
+                   "a held event was retried and booked; the position point it produced follows",
+                   manager.ledger().payloadOf(u.eventId()).orElse(null));
+            publishUpdate(u);
         }
     }
 
@@ -381,10 +417,12 @@ public class PositionManagerActor extends AbstractActor {
         } catch (RuntimeException failed) {
             publishFailures++;
             unpublished.add(new Pending(eventId, position));
-            log.warn(name() + ": booked but failed to publish " + position.accountingKey()
+            String why = "booked but failed to publish " + position.accountingKey()
                     + " at " + position.positionTime() + ": " + failed
                     + ". The booking stands and the update is retained; the event remains BOOKED "
-                    + "rather than PUBLISHED, so what a subscriber is missing stays answerable.");
+                    + "rather than PUBLISHED, so what a subscriber is missing stays answerable.";
+            log.warn(name() + ": " + why);
+            reportAbout(Outcomes.PUBLICATION_FAILED, why, eventId, position);
             return false;
         }
     }
@@ -460,6 +498,10 @@ public class PositionManagerActor extends AbstractActor {
             if (attempt(item.eventId(), item.position())) {   // re-retains on failure, in order
                 manager.markPublished(item.eventId());
                 published++;
+                reportAbout(Outcomes.PUBLICATION_REPAIRED,
+                            "a retained position point reached the bus on a later attempt, so "
+                            + "the gap this event left is closed",
+                            item.eventId(), item.position());
             }
         }
         return published;
@@ -492,6 +534,7 @@ public class PositionManagerActor extends AbstractActor {
                 quarantined++;
                 log.warn(name() + ": quarantined an event from '" + topic.name() + "': "
                         + r.detail());
+                report(Outcomes.QUARANTINED, r.detail(), payload);
                 onNotApplied(r, payload);
             }
         }
@@ -509,6 +552,131 @@ public class PositionManagerActor extends AbstractActor {
     protected void onNotApplied(IngestionResult result, Datum payload) {
         // Intentionally empty.
     }
+
+    // ------------------------------------------------------------------
+    // Reporting what produced no position
+    // ------------------------------------------------------------------
+
+    /** The outcome codes, which are the published contract of {@link EventOutcome#outcome()}. */
+    public static final class Outcomes {
+        public static final String QUARANTINED = "QUARANTINED";
+        public static final String RELEASED = "RELEASED";
+        public static final String PUBLICATION_FAILED = "PUBLICATION_FAILED";
+        public static final String PUBLICATION_REPAIRED = "PUBLICATION_REPAIRED";
+        public static final String QUOTE_REFUSED = "QUOTE_REFUSED";
+        public static final String UNHANDLED = "UNHANDLED";
+
+        private Outcomes() {}
+    }
+
+    /**
+     * Report an outcome about an event, carrying whatever of its identity the payload states.
+     *
+     * <p>Does nothing without an outcome topic, so the reporting is opt-in and costs an absent
+     * check when it is off.
+     */
+    private void report(String outcome, String detail, Datum about) {
+        if (outcomeTopic == null) {
+            return;
+        }
+        String eventId = "", sourceId = "", accountingKey = "";
+        String strategyId = "", portfolioId = "", instrumentId = "", typeId = "";
+        Long eventTime = null;
+        // No common interface over the event families, and inventing one for this would put a
+        // reporting concern into the datum contract. Four branches, each naming its own fields.
+        if (about instanceof Execution e) {
+            eventId = e.eventId(); sourceId = e.sourceId(); accountingKey = e.accountingKey();
+            strategyId = e.strategyId(); portfolioId = e.portfolioId();
+            instrumentId = e.instrumentId(); eventTime = e.eventTime();
+            typeId = Execution.TYPE_ID;
+        } else if (about instanceof Cost c) {
+            eventId = c.eventId(); sourceId = c.sourceId(); accountingKey = c.accountingKey();
+            strategyId = c.strategyId(); portfolioId = c.portfolioId();
+            instrumentId = c.instrumentId(); eventTime = c.eventTime();
+            typeId = Cost.TYPE_ID;
+        } else if (about instanceof CorpAction a) {
+            eventId = a.eventId(); sourceId = a.sourceId(); accountingKey = a.accountingKey();
+            strategyId = a.strategyId(); portfolioId = a.portfolioId();
+            instrumentId = a.instrumentId(); eventTime = a.eventTime();
+            typeId = CorpAction.TYPE_ID;
+        } else if (about instanceof EventVoid v) {
+            eventId = v.eventId(); sourceId = v.sourceId(); accountingKey = v.accountingKey();
+            instrumentId = v.instrumentId(); eventTime = v.eventTime();
+            typeId = EventVoid.TYPE_ID;
+        } else if (about instanceof Quote q) {
+            // A quote is booked to nobody, so it has an instrument and no accounting identity.
+            sourceId = q.sourceId(); instrumentId = q.instrumentId(); eventTime = q.quoteTime();
+            typeId = Quote.TYPE_ID;
+        } else if (about != null) {
+            typeId = about.getClass().getName();
+        }
+        emitOutcomeSafely(new EventOutcome(
+                name(), dispatchTime, outcome, detail,
+                blankToNull(eventId), eventTime, blankToNull(typeId), blankToNull(sourceId),
+                blankToNull(accountingKey), blankToNull(strategyId), blankToNull(portfolioId),
+                blankToNull(instrumentId)));
+    }
+
+    /**
+     * Report an outcome about a position point rather than about an incoming event.
+     *
+     * <p>The publication outcomes have no payload to read an identity from: by then the event has
+     * become a {@link Position}, and the original is in the ledger. The identity is taken from
+     * the position, and the event's own type and source from the ledger where it still holds
+     * them, so a report about a failed publication says as much as one about a refusal.
+     */
+    private void reportAbout(String outcome, String detail, String eventId, Position position) {
+        if (outcomeTopic == null) {
+            return;
+        }
+        Datum original = manager.ledger().payloadOf(eventId).orElse(null);
+        String typeId = null, sourceId = null;
+        if (original instanceof Execution e) {
+            typeId = Execution.TYPE_ID; sourceId = e.sourceId();
+        } else if (original instanceof Cost c) {
+            typeId = Cost.TYPE_ID; sourceId = c.sourceId();
+        } else if (original instanceof CorpAction a) {
+            typeId = CorpAction.TYPE_ID; sourceId = a.sourceId();
+        }
+        emitOutcomeSafely(new EventOutcome(
+                name(), dispatchTime, outcome, detail,
+                blankToNull(eventId), position.positionTime(), typeId, sourceId,
+                blankToNull(position.accountingKey()), blankToNull(position.strategyId()),
+                blankToNull(position.portfolioId()), blankToNull(position.instrumentId())));
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isEmpty() ? null : s;
+    }
+
+    /**
+     * Publish an outcome, and never let doing so disturb the run it is describing.
+     *
+     * <p>The one place in this class where a publication failure is swallowed rather than
+     * retained. A position point that does not reach a subscriber is a gap in the books, which is
+     * why {@link #attempt} keeps it; a report that does not reach one is a gap in the commentary.
+     * Retaining those would also mean a failing bus produced an ever-growing queue of reports
+     * about its own failure, each of which would fail.
+     */
+    private void emitOutcomeSafely(EventOutcome outcome) {
+        try {
+            emitOutcome(outcome);
+        } catch (RuntimeException failed) {
+            outcomeFailures++;
+            log.warn(name() + ": could not report a " + outcome.outcome() + " outcome: " + failed
+                    + ". The booking and the quarantine are unaffected; only the commentary is.");
+        }
+    }
+
+    /** A seam, for the same reason {@link #emit} is one. */
+    protected void emitOutcome(EventOutcome outcome) {
+        publish(outcomeTopic, outcome);
+    }
+
+    private long outcomeFailures;
+
+    /** How many outcome reports could not be published. */
+    public long outcomeFailureCount() { return outcomeFailures; }
 
     // ------------------------------------------------------------------
     // Counts, so a run's outcome is readable rather than inferred from logs
