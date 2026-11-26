@@ -334,24 +334,16 @@ class PositionManagerActorEngineTest {
     }
 
     @Test
-    void aReleaseOnALaterTickIsRetainedBecauseTheBusRefusesABackdatedPublication()
-            throws Exception {
-        // An open defect, asserted rather than described, because the scenario above had to be
-        // shaped around it and that shaping must not hide it.
+    void aReleaseOnALaterTickReachesTheSubscriberUnderTwoTimes() throws Exception {
+        // The defect this replaces: two correct rules used to collide. A deferred point must
+        // report the position as it was, under the time of the transition it describes; and the
+        // bus refuses an acausal publish, an event stamped before the current simulation time. A
+        // fill held past its own tick and released when its instrument arrived was therefore
+        // booked, retained, and permanently unsendable.
         //
-        // Two rules collide. A deferred update reports the position as it was, under the event
-        // time of the transition it describes: publishing today's figures under yesterday's time
-        // would announce a position that never held. And the bus refuses an acausal publish - an
-        // event stamped before the current simulation time. A fill held past its own tick,
-        // released when its instrument arrives later, therefore cannot be published at all: the
-        // booking stands, the update is retained, and no subscriber ever sees it.
-        //
-        // What is correct today is that nothing is lost. What is not yet decided is how a
-        // published position carries two times - the accounting time of the transition and the
-        // bus time of the publication - which the old A_Datum distinguished and this schema
-        // currently collapses into one. Until that is settled, every release across a tick
-        // boundary, and every pending publication recovered from a checkpoint, is owed and
-        // unsendable. This test fails the moment that is fixed, which is the intent.
+        // Separating the two times dissolves it rather than trading one off against the other.
+        // The point is published NOW, which is what makes it legal, and carries the accounting
+        // time of the transition as an ordinary field, which is what keeps it true.
         MultiClientEngine engine = new MultiClientEngine("engine", START, END);
 
         HeartBeatGateway beat = new HeartBeatGateway("beat", BEATS, "B", BEAT_PERIOD, FIRST_BEAT,
@@ -375,21 +367,25 @@ class PositionManagerActorEngineTest {
         new Thread(beat, "beat").start();
         engineThread.join(20_000);
 
-        // The booking is real: held on arrival, then booked when the instrument took effect.
+        // Held on arrival, then booked when the instrument took effect a tick later.
         assertThat(manager.quarantinedCount()).isOne();
         assertThat(manager.manager().trackerFor(ALPHA).orElseThrow().signedPosition())
                 .isEqualByComparingTo(new BigDecimal("10"));
 
-        // The publication is not, and is owed rather than discarded.
-        assertThat(capturer.received).as("no subscriber can be reached for a backdated point")
-                .isEmpty();
-        assertThat(manager.publishFailureCount()).isPositive();
-        assertThat(manager.unpublished()).extracting(Position::signedPosition)
-                .as("retained, with the position it described, for whenever this can be sent")
-                .containsExactly(10L);
-        assertThat(manager.manager().bookedButUnpublished())
-                .as("and the lifecycle says so, rather than reporting it published")
-                .isNotEmpty();
+        // And delivered, which is the whole point.
+        assertThat(capturer.received).extracting(Position::signedPosition).containsExactly(10L);
+        Position published = capturer.received.get(0);
+        assertThat(published.positionTime()).as("the fill's own time, on the first tick")
+                .isEqualTo(FIRST_BEAT);
+        assertThat(published.publicationTime()).as("the tick the instrument arrived on")
+                .isEqualTo(FIRST_BEAT + BEAT_PERIOD);
+        assertThat(published.publicationTime()).isGreaterThan(published.positionTime());
+
+        // Nothing is owed, and the lifecycle agrees.
+        assertThat(manager.publishFailureCount()).isZero();
+        assertThat(manager.unpublished()).isEmpty();
+        assertThat(manager.manager().bookedButUnpublished()).isEmpty();
+        assertThat(manager.manager().stateOf("ev-held")).contains(EventState.PUBLISHED);
     }
 
     /** Publishes a fill on one tick and the instrument it needs on the next. */

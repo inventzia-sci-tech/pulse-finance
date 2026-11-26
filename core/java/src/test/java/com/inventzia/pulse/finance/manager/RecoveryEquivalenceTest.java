@@ -274,7 +274,7 @@ class RecoveryEquivalenceTest {
 
         com.inventzia.pulse.finance.schemas.Position retained =
                 new com.inventzia.pulse.finance.schemas.Position(
-                        CL_ALPHA.key(), "alpha", "book1", "CL", 1_100L, 10L,
+                        CL_ALPHA.key(), "alpha", "book1", "CL", 1_100L, 1_100L, 10L,
                         new BigDecimal("50"), "ID_TRD");
         Path file = dir.resolve("manager.json");
         m.checkpoint(List.of(java.util.Map.<String, Datum>entry("ev-1", retained))).writeTo(file);

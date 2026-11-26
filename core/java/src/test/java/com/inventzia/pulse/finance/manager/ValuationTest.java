@@ -162,7 +162,7 @@ class ValuationTest {
     @Test
     void anUnmarkedPositionReportsItsBookedFactsAndNoValuation() {
         PositionManager m = managerWithPosition();
-        PositionState s = m.positionStateFor(CL_ALPHA, "ID_TRD", 1_100L).orElseThrow();
+        PositionState s = m.positionStateFor(CL_ALPHA, "ID_TRD", 1_100L, 1_100L).orElseThrow();
 
         // Booked: present.
         assertThat(s.accountingKey()).isEqualTo(CL_ALPHA.key());
@@ -189,7 +189,7 @@ class ValuationTest {
     void aMarkedPositionReportsItsValuationExactly() {
         PositionManager m = managerWithPosition();
         m.accept(quote(1_200L, "60", "62"));
-        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L).orElseThrow();
+        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L, 1_200L).orElseThrow();
 
         assertThat(s.valuationStatus()).isEqualTo("AVAILABLE");
         assertThat(s.markPrice()).isEqualByComparingTo(new BigDecimal("61"));
@@ -213,7 +213,7 @@ class ValuationTest {
                 new BigDecimal("250"), "USD", "clearing", null, null, null));
         m.accept(quote(1_200L, "60", "62"));
 
-        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L).orElseThrow();
+        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L, 1_200L).orElseThrow();
         assertThat(s.cumulativeFees()).isEqualByComparingTo(new BigDecimal("250"));
         assertThat(s.cumulativeGrossPnl()).isEqualByComparingTo(new BigDecimal("110000"));
         assertThat(s.cumulativeNetPnl()).isEqualByComparingTo(new BigDecimal("109750"));
@@ -229,7 +229,7 @@ class ValuationTest {
                                null, null, null, null, null, null, null, null, null));
         m.accept(quote(1_400L, "60", "62"));
 
-        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_400L).orElseThrow();
+        PositionState s = m.positionStateFor(CL_ALPHA, "ID_MARK", 1_400L, 1_400L).orElseThrow();
         assertThat(s.signedPosition()).isZero();
         assertThat(s.positionVwap()).as("no average price exists when flat").isEqualByComparingTo(BigDecimal.ZERO);
         assertThat(s.unrealizedPnl()).as("flat, so the mark moves nothing")
@@ -248,9 +248,9 @@ class ValuationTest {
         m.accept(quote(1_200L, "60", "62"));
 
         assertThat(m.identitiesHolding("CL")).containsExactly(CL_ALPHA, beta);
-        assertThat(m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L).orElseThrow().unrealizedPnl())
+        assertThat(m.positionStateFor(CL_ALPHA, "ID_MARK", 1_200L, 1_200L).orElseThrow().unrealizedPnl())
                 .isEqualByComparingTo(new BigDecimal("110000"));
-        assertThat(m.positionStateFor(beta, "ID_MARK", 1_200L).orElseThrow().unrealizedPnl())
+        assertThat(m.positionStateFor(beta, "ID_MARK", 1_200L, 1_200L).orElseThrow().unrealizedPnl())
                 .as("short 4 at 50 marked at 61: (-4*61 + 200) * 1000")
                 .isEqualByComparingTo(new BigDecimal("-44000"));
     }
@@ -258,6 +258,6 @@ class ValuationTest {
     @Test
     void anUnbookedIdentityHasNoState() {
         assertThat(new PositionManager()
-                .positionStateFor(CL_ALPHA, "ID_TRD", 1L)).isEmpty();
+                .positionStateFor(CL_ALPHA, "ID_TRD", 1L, 1L)).isEmpty();
     }
 }

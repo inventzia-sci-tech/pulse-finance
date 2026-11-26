@@ -31,6 +31,7 @@ import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
@@ -155,6 +156,7 @@ public final class PositionManagerActorEngineRun {
         Topic<CorpAction> actions = new Topic<>("orderflow.actions", CorpAction.class);
         Topic<Quote> quotes = new Topic<>("marketdata.quotes", Quote.class);
         Topic<Position> positions = new Topic<>("finance.positions", Position.class);
+        Topic<PositionState> states = new Topic<>("finance.states", PositionState.class);
         Topic<EventOutcome> outcomes = new Topic<>("finance.outcomes", EventOutcome.class);
 
         // ------------------------------------------------------------------
@@ -176,7 +178,8 @@ public final class PositionManagerActorEngineRun {
         PositionManager manager = new PositionManager();
         EventJournal journal = new EventJournal(staging.resolve("journal.jsonl"));
         manager.attachJournal(journal);
-        Narrating positionManager = new Narrating("PositionManager", manager, positions, outcomes);
+        Narrating positionManager =
+                new Narrating("PositionManager", manager, positions, states, outcomes);
 
         Capturer subscriber = new Capturer("Subscriber");
 
@@ -199,10 +202,12 @@ public final class PositionManagerActorEngineRun {
                        actions, List.of(ALPHA.key()),
                        quotes, List.of(INSTRUMENT)),
                 Map.of(positions, List.of(ALPHA.key()),
+                       states, List.of(ALPHA.key()),
                        outcomes, List.of("PositionManager")),
                 true);
 
-        engine.registerActor(subscriber, Map.of(positions, List.of(ALPHA.key())), Map.of());
+        engine.registerActor(subscriber,
+                Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), Map.of());
 
         // ------------------------------------------------------------------
         // The run
@@ -220,6 +225,9 @@ public final class PositionManagerActorEngineRun {
             run.recordRoute(engine, actions, List.of(ALPHA.key()));
             run.recordRoute(engine, quotes, List.of(INSTRUMENT));
             run.recordRoute(engine, positions, List.of(ALPHA.key()));
+            // Both output streams, because only the state carries valuation: a point that
+            // invalidated its own mark reports it in exactly one place.
+            run.recordRoute(engine, states, List.of(ALPHA.key()));
             // The manager's own lifecycle, for the same reason the engine's is recorded: what it
             // declined to do travels no position, so without this it is in the log alone.
             run.recordRoute(engine, outcomes, List.of("PositionManager"));
@@ -255,7 +263,7 @@ public final class PositionManagerActorEngineRun {
         // ------------------------------------------------------------------
         check("the engine completed", engine.status() == GatewayStatus.COMPLETE);
         report(manager, positionManager, subscriber);
-        restart(manager, journal, staging, paths);
+        restart(manager, positionManager, journal, staging, paths);
         recording(paths, subscriber);
 
         banner("result");
@@ -281,17 +289,17 @@ public final class PositionManagerActorEngineRun {
         banner("the accounting");
         PositionTracker t = m.trackerFor(ALPHA).orElseThrow();
         System.out.println("  position           " + t.signedPosition()
-                           + "   (10 + 7 held fills, doubled by the split)");
+                           + "   (10 + 7 held, doubled by the split, plus a last 5)");
         System.out.println("  cumulative income  " + t.cumulativeIncome());
         System.out.println("  withholding        " + t.cumulativeWithholding());
         System.out.println("  cash               " + t.cash()
-                           + "  (850 paid out for 17 units, 85 net back from the distribution)");
+                           + "  (850 then 150 paid out, 85 net back from the distribution)");
         System.out.println("  residual at mark 0 " + t.reconciliationDiscrepancy(BigDecimal.ZERO)
                            + "      (the identity, where it is mark-independent)");
-        check("position is 34", t.signedPosition().compareTo(new BigDecimal("34")) == 0);
+        check("position is 39", t.signedPosition().compareTo(new BigDecimal("39")) == 0);
         check("income is 100", t.cumulativeIncome().compareTo(new BigDecimal("100")) == 0);
         check("withholding is 15", t.cumulativeWithholding().compareTo(new BigDecimal("15")) == 0);
-        check("cash is -765", t.cash().compareTo(new BigDecimal("-765")) == 0);
+        check("cash is -915", t.cash().compareTo(new BigDecimal("-915")) == 0);
         check("the identity holds", t.reconciliationDiscrepancy(BigDecimal.ZERO).signum() == 0);
 
         banner("valuation");
@@ -320,21 +328,47 @@ public final class PositionManagerActorEngineRun {
 
         banner("what is owed");
         System.out.println("  publication failures " + actor.publishFailureCount()
-                           + "     (the distribution's first attempt)");
-        System.out.println("  still unpublished    " + actor.unpublished().size());
+                           + "     (the distribution's first attempt, then the last fill's two "
+                           + "outputs)");
+        System.out.println("  points still owed    " + actor.owedCount());
         System.out.println("  booked, unpublished  " + m.bookedButUnpublished().size());
         System.out.println("  unannounced updates  " + m.unannouncedUpdates().size());
-        check("the failed publication was repaired",
-              actor.publishFailureCount() == 1 && actor.unpublished().isEmpty());
-        check("nothing is owed",
-              m.bookedButUnpublished().isEmpty() && m.unannouncedUpdates().isEmpty());
+        // Three refusals, two outcomes: the distribution's was repaired within its tick, and the
+        // last fill's was left outstanding on purpose, for the checkpoint to carry.
+        check("every refusal was accounted for", actor.publishFailureCount() == 3);
+        check("the distribution's publication was repaired",
+              m.stateOf("ca-usd").orElseThrow() == EventState.PUBLISHED);
+        check("exactly one point is still owed, which is the one left outstanding",
+              actor.owedCount() == 1 && m.bookedButUnpublished().size() == 1);
 
         banner("the published sequence, as the subscriber saw it");
+        System.out.println("  accounting  on the bus  point    units  vwap");
         for (Position p : subscriber.received) {
-            System.out.printf("  t=%-6d %-8s %4d units  vwap %-14s key %s%n",
-                              p.positionTime(), p.positionPoint(), p.signedPosition(),
-                              p.positionVwap().toPlainString(), p.getDatumKey());
+            System.out.printf("  %-11d %-11d %-8s %4d  %s%n",
+                              p.positionTime(), p.publicationTime(), p.positionPoint(),
+                              p.signedPosition(), p.positionVwap().toPlainString());
         }
+        check("a point released a tick after its fill was published under the later time",
+              subscriber.received.stream()
+                      .anyMatch(p -> p.publicationTime() > p.positionTime()));
+        check("and never before the transition it describes",
+              subscriber.received.stream()
+                      .allMatch(p -> p.publicationTime() >= p.positionTime()));
+
+        banner("the state stream, which is the only one carrying valuation");
+        for (PositionState st : subscriber.states) {
+            System.out.printf("  t=%-11d %-8s %4d units  %-9s mark %s%n",
+                              st.stateTime(), st.positionPoint(), st.signedPosition(),
+                              st.valuationStatus(),
+                              st.markPrice() == null ? "none" : st.markPrice().toPlainString());
+        }
+        PositionState splitPoint = subscriber.states.stream()
+                .filter(st -> "CACT".equals(st.positionPoint()) && st.signedPosition() == 34L)
+                .findFirst().orElse(null);
+        check("the split published a state", splitPoint != null);
+        check("and it reports NO valuation, because the split changed the unit its mark was in",
+              splitPoint != null && "NO_QUOTE".equals(splitPoint.valuationStatus())
+              && splitPoint.markPrice() == null);
         check("the sequence is 10, 17, 17, 34",
               subscriber.received.stream().map(Position::signedPosition).toList()
                       .equals(List.of(10L, 17L, 17L, 34L)));
@@ -346,13 +380,23 @@ public final class PositionManagerActorEngineRun {
     }
 
     /** Checkpoint into the run directory, bring the journal in beside it, and restore from both. */
-    private static void restart(PositionManager m, EventJournal journal, Path staging,
-                                RunLayout.RunPaths paths) throws IOException {
+    private static void restart(PositionManager m, Narrating actor, EventJournal journal,
+                                Path staging, RunLayout.RunPaths paths) throws IOException {
         banner("the restart");
         Path home = paths == null ? staging : paths.dir();
         Path checkpoint = home.resolve("manager-checkpoint.json");
         PositionSnapshot before = m.trackerFor(ALPHA).orElseThrow().snapshot();
-        m.checkpoint().writeTo(checkpoint);
+
+        // The scripted last failure is still owed, so the checkpoint has something to carry.
+        var owed = actor.pendingForCheckpoint();
+        System.out.println("  owed at checkpoint " + owed.size()
+                           + "  " + owed.stream().map(java.util.Map.Entry::getKey).toList());
+        check("a publication was still outstanding when the checkpoint was taken",
+              owed.size() == 1);
+        check("and the ledger says so rather than reporting it published",
+              !m.bookedButUnpublished().isEmpty());
+
+        m.checkpoint(owed).writeTo(checkpoint);
         journal.close();
 
         Path journalFile = home.resolve("manager-journal.jsonl");
@@ -379,8 +423,37 @@ public final class PositionManagerActorEngineRun {
         check("the mark survived", restored.markFor(INSTRUMENT)
                 .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
         check("the quarantined action survived", restored.quarantine().held().size() == 1);
-        check("nothing came back owed", restored.unannouncedUpdates().isEmpty()
-              && restored.bookedButUnpublished().isEmpty());
+
+        // The outstanding publication comes back, and a fresh actor can discharge it. This is
+        // what a restart owes its subscribers: the point the previous run booked and failed to
+        // send, re-offered under a publication time of now, which is the only reason it can go
+        // out at all.
+        Recovering recovering = new Recovering("PositionManager", restored);
+        int published = recovering.adoptRecoveredPublications();
+        System.out.println("  recovered publications " + published);
+        for (Position p : recovering.published) {
+            System.out.printf("    %4d units as %-7s accounting t=%d, re-offered at t=%d%n",
+                              p.signedPosition(), p.positionPoint(), p.positionTime(),
+                              p.publicationTime());
+        }
+        check("the outstanding publication was recovered and sent", published == 1);
+        check("it kept the accounting time of the booking it describes",
+              recovering.published.size() == 1
+              && recovering.published.get(0).positionTime() == Scenario.outstandingFrom);
+        check("and nothing is owed afterwards",
+              restored.bookedButUnpublished().isEmpty()
+              && restored.unannouncedUpdates().isEmpty());
+    }
+
+    /** A fresh actor for the restored manager, capturing what recovery sends. */
+    private static final class Recovering extends PositionManagerActor {
+        final List<Position> published = new ArrayList<>();
+
+        Recovering(String name, PositionManager m) {
+            super(name, m, new Topic<>("finance.positions", Position.class));
+        }
+
+        @Override protected void emit(Position position) { published.add(position); }
     }
 
     /**
@@ -399,6 +472,7 @@ public final class PositionManagerActorEngineRun {
         List<Long> recordedPositions = new ArrayList<>();
         int events = 0;
         int statusEvents = 0;
+        int recordedStates = 0;
         String mode = "?";
         for (String line : lines) {
             JsonNode n = JSON.readTree(line);
@@ -409,6 +483,8 @@ public final class PositionManagerActorEngineRun {
                     String topic = n.path("topic").asText();
                     if (topic.equals("finance.positions")) {
                         recordedPositions.add(n.path("payload").path("signedPosition").asLong());
+                    } else if (topic.equals("finance.states")) {
+                        recordedStates++;
                     } else if (topic.startsWith("engine.")) {
                         statusEvents++;
                     }
@@ -420,6 +496,7 @@ public final class PositionManagerActorEngineRun {
                            + " lines, " + events + " events, mode " + mode);
         System.out.println("  status events        " + statusEvents);
         System.out.println("  recorded positions   " + recordedPositions);
+        System.out.println("  recorded states      " + recordedStates);
         System.out.println("  manifest             " + paths.manifest().getFileName()
                            + "  runStatus "
                            + JSON.readTree(paths.manifest().toFile()).path("runStatus").asText());
@@ -429,6 +506,8 @@ public final class PositionManagerActorEngineRun {
         check("the recording holds the published positions the subscriber saw",
               recordedPositions.equals(
                       subscriber.received.stream().map(Position::signedPosition).toList()));
+        check("and the state stream too",
+              recordedStates == subscriber.states.size() && recordedStates > 0);
         check("the recording holds the inputs too", events > recordedPositions.size());
         check("the manifest was finalized as completed",
               JSON.readTree(paths.manifest().toFile()).path("runStatus").asText()
@@ -460,8 +539,8 @@ public final class PositionManagerActorEngineRun {
         private boolean failed;
 
         Narrating(String name, PositionManager m, Topic<Position> topic,
-                  Topic<EventOutcome> outcomes) {
-            super(name, m, topic, null, outcomes);
+                  Topic<PositionState> states, Topic<EventOutcome> outcomes) {
+            super(name, m, topic, states, outcomes);
         }
 
         @Override
@@ -497,12 +576,30 @@ public final class PositionManagerActorEngineRun {
 
         @Override
         protected void emit(Position position) {
-            if (!failed && PositionUpdate.CORPORATE_ACTION.equals(position.positionPoint())) {
-                failed = true;
-                System.out.println("    publication FAILS (subscriber unavailable), update kept");
+            refuseIfScripted(position.positionPoint(), position.publicationTime());
+            super.emit(position);
+        }
+
+        @Override
+        protected void emitState(PositionState state) {
+            refuseIfScripted(state.positionPoint(), state.publicationTime());
+            super.emitState(state);
+        }
+
+        /**
+         * Two scripted refusals: one repaired within its tick, one left outstanding on purpose so
+         * the checkpoint has something to carry and the restart has something to recover.
+         */
+        private void refuseIfScripted(String positionPoint, long publishedAt) {
+            if (publishedAt >= Scenario.outstandingFrom) {
+                System.out.println("    publication FAILS and is left outstanding");
                 throw new IllegalStateException("subscriber unavailable");
             }
-            super.emit(position);
+            if (!failed && PositionUpdate.CORPORATE_ACTION.equals(positionPoint)) {
+                failed = true;
+                System.out.println("    publication FAILS (subscriber unavailable), point kept");
+                throw new IllegalStateException("subscriber unavailable");
+            }
         }
 
         @Override
@@ -550,6 +647,7 @@ public final class PositionManagerActorEngineRun {
         private final Topic<Quote> quotes;
         private int step;
         static volatile long splitAt;
+        static volatile long outstandingFrom = Long.MAX_VALUE;
 
         Scenario(String name, Topic<Instrument> instruments, Topic<Execution> fills,
                  Topic<CorpAction> actions, Topic<Quote> quotes) {
@@ -565,27 +663,38 @@ public final class PositionManagerActorEngineRun {
             long t = payload.getDatumTime();
             switch (step++) {
                 case 0 -> {
-                    System.out.println("-- two fills, then the instrument they were waiting for");
+                    System.out.println("-- two fills, before anything describes the instrument");
                     publish(fills, fill("f1", 10L, "50", t));
                     publish(fills, fill("f2", 7L, "50", t));
-                    publish(instruments, instrument(t));
                 }
                 case 1 -> {
+                    // A tick later, which is the case that could not be published at all while
+                    // the accounting and bus times were one field.
+                    System.out.println("-- the instrument, a tick later: both fills release");
+                    publish(instruments, instrument(t));
+                }
+                case 2 -> {
                     System.out.println("-- a distribution in the wrong currency, then a good one, "
                                        + "then a quote");
                     publish(actions, distribution("ca-eur", t, "EUR", "100", "0", "100"));
                     publish(actions, distribution("ca-usd", t, "USD", "100", "15", "85"));
                     publish(quotes, quote(t, "60", "62"));
                 }
-                case 2 -> {
+                case 3 -> {
                     System.out.println("-- a 2-for-1 split, then a quote still in the old units");
                     splitAt = t;
                     publish(actions, split("ca-split", t));
                     publish(quotes, quote(t, "60", "62"));
                 }
-                case 3 -> {
+                case 4 -> {
                     System.out.println("-- a post-split quote, which is eligible");
                     publish(quotes, quote(t, "30", "32"));
+                }
+                case 5 -> {
+                    System.out.println("-- a last fill whose publication fails and is left "
+                                       + "outstanding, to be recovered after the restart");
+                    outstandingFrom = t;
+                    publish(fills, fill("f3", 5L, "30", t));
                 }
                 default -> { }
             }
@@ -629,13 +738,21 @@ public final class PositionManagerActorEngineRun {
 
         Capturer(String name) { super(name); }
 
+        final List<PositionState> states = new CopyOnWriteArrayList<>();
+
         @Override
         public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
             if (payload instanceof Position p) {
                 received.add(p);
                 routedKeys.add(p.getDatumKey());
-                System.out.printf("    published %4d units as %s at t=%d%n",
-                                  p.signedPosition(), p.positionPoint(), p.positionTime());
+                System.out.printf("    published %4d units as %-7s accounting t=%d, on the bus "
+                                  + "at t=%d%n",
+                                  p.signedPosition(), p.positionPoint(), p.positionTime(),
+                                  p.publicationTime());
+            } else if (payload instanceof PositionState st) {
+                states.add(st);
+                System.out.printf("      state   %4d units as %-7s valuation %s%n",
+                                  st.signedPosition(), st.positionPoint(), st.valuationStatus());
             }
         }
     }

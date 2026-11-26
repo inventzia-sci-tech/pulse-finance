@@ -28,13 +28,17 @@ class PositionState(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.PositionState"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "accounting_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "state_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     accounting_key: str = Field(alias="accountingKey")
     """The routing key: the canonical encoding of the accounting identity triple (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost, EventVoid and Position carry. See AccountingIdentity.
 Beacon routes one-to-one per (topic, key), so keying on the instrument alone would allow a single publisher per instrument and two strategies holding CL would contend for one slot with indistinguishable payloads. The original kept them apart by encoding the strategy in the topic name (POS-STATE-PUB_<strategyId>), which is the implicit dependence on naming that D4a removed"""
     state_time: int = Field(alias="stateTime")
-    """The time this state describes, in epoch milliseconds: the business time of the event that produced it, never a clock reading. The original called this datumTime and derived its date and timeUtc fields from it, which are dropped here for that reason"""
+    """The accounting time: when this state held, in epoch milliseconds. For a point driven by a booking it is the event's business time; for one driven by a new mark it is the quote's observation time, which is the moment the valuation became true.
+WHY THERE ARE TWO TIMES ON THIS MESSAGE. stateTime is when the position held; the publication time is when this message was put on the bus. They are the same for a point published as it is booked, and they differ exactly when something was delayed: an event held waiting for its instrument description is booked when the description arrives, and a point retained through a failed publication reaches the bus later still. The old A_Datum distinguished datumTime from publish and receive time for the same reason, and collapsing them here cost more than the field saved.
+One of the two has to be the routing time, and it has to be this one. The bus refuses an event stamped before the current simulation time, so a point published under the accounting time of a transition that happened earlier is not merely confusing, it cannot be published at all: a release across a tick boundary was booked, retained and permanently unsendable. Routing on the publication time makes it sendable; carrying the accounting time as an ordinary field means nothing is lost by doing so"""
+    publication_time: int = Field(alias="publicationTime")
+    """The routing time: when this message was published, in epoch milliseconds. At or after stateTime, never before. See stateTime for why the two are separate"""
     strategy_id: str = Field(alias="strategyId")
     """The strategy whose position this is. One component of the accounting identity (D4a), carried as its own field so a consumer can filter and group without parsing the key"""
     portfolio_id: str = Field(alias="portfolioId")
@@ -104,4 +108,4 @@ New. Null unless valuationStatus is AVAILABLE, for the same reason as gross"""
 
     @property
     def datum_time(self) -> int:
-        return self.state_time
+        return self.publication_time

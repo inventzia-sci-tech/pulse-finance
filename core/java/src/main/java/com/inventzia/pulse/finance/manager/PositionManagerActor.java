@@ -130,16 +130,77 @@ public class PositionManagerActor extends AbstractActor {
     public PositionManagerActor(String name, PositionManager manager,
                                 Topic<Position> positionTopic, Topic<PositionState> stateTopic,
                                 Topic<EventOutcome> outcomeTopic) {
+        this(name, manager, positionTopic, stateTopic, outcomeTopic, FailurePolicy.HALT);
+    }
+
+    /**
+     * @param failurePolicy what to do when this actor cannot carry out its own contract. See
+     *                      {@link FailurePolicy}: the default is {@link FailurePolicy#HALT},
+     *                      because books that stop are a problem somebody fixes and books that
+     *                      keep moving after an internal failure are one nobody sees
+     */
+    public PositionManagerActor(String name, PositionManager manager,
+                                Topic<Position> positionTopic, Topic<PositionState> stateTopic,
+                                Topic<EventOutcome> outcomeTopic, FailurePolicy failurePolicy) {
         super(name);
         this.manager = Objects.requireNonNull(manager, "manager");
         this.positionTopic = positionTopic;
         this.stateTopic = stateTopic;
         this.outcomeTopic = outcomeTopic;
+        this.failurePolicy = Objects.requireNonNull(failurePolicy, "failurePolicy");
     }
 
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
         dispatchTime = payload.getDatumTime();
+        if (isHalted()) {
+            refusedWhileHalted++;
+            // Reported once, not once per event: a halted actor on a busy feed would otherwise
+            // publish a report per message about a condition that has not changed since the
+            // first one. The count is what says how much went by.
+            if (refusedWhileHalted == 1) {
+                report(Outcomes.REFUSED_WHILE_HALTED,
+                       "this actor halted on " + failure + " and is not booking. Events are "
+                       + "being refused rather than applied to books that stopped being arrived "
+                       + "at properly; the count of refusals stands in for the rest.", payload);
+            }
+            return;
+        }
+        try {
+            handle(topic, payload);
+        } catch (RuntimeException broken) {
+            fail(broken, payload);
+        }
+    }
+
+    /**
+     * Note an internal failure and apply the policy.
+     *
+     * <p>Distinct from everything {@code accept} does: external input never throws, it quarantines.
+     * Reaching here means something the actor relies on did not hold.
+     */
+    private void fail(RuntimeException broken, Datum payload) {
+        if (failure == null) {
+            failure = broken;
+        }
+        log.severe(name() + ": internal failure while handling " + payload.getClass().getName()
+                + ": " + broken + ". Policy " + failurePolicy + ". "
+                + (failurePolicy == FailurePolicy.HALT
+                   ? "Booking has stopped; the books stand at the last state arrived at properly. "
+                     + "This does not stop the run: Beacon has no essential-actor propagation yet, "
+                     + "so downstream actors keep running and will see no further positions."
+                   : "Continuing, because the policy says the accounting is advisory."));
+        report(Outcomes.ACTOR_FAILED,
+               "internal failure: " + broken + ". Policy " + failurePolicy
+               + (failurePolicy == FailurePolicy.HALT ? "; this actor has stopped booking"
+                                                      : "; this actor is continuing"),
+               payload);
+        if (failurePolicy == FailurePolicy.CONTINUE) {
+            failure = null;      // noted and published, but not latched: the next event is tried
+        }
+    }
+
+    private <P extends Datum> void handle(Topic<P> topic, P payload) {
         if (payload instanceof Execution e) {
             record(publishIfApplied(e.eventId(), manager.accept(e)), topic, payload);
         } else if (payload instanceof Cost c) {
@@ -263,26 +324,94 @@ public class PositionManagerActor extends AbstractActor {
      * @return whether the compact view reached the bus
      */
     private boolean publishUpdate(PositionUpdate u) {
+        return publishUpdate(u, positionTopic != null, stateTopic != null);
+    }
+
+    /**
+     * Build and deliver one point to the outputs named, from the state the update captured.
+     *
+     * <p>The two flags are what a retry needs: an event whose compact view went out and whose
+     * state did not owes only the state, and re-sending the half that already arrived would
+     * publish it twice.
+     */
+    private boolean publishUpdate(PositionUpdate u, boolean wantPosition, boolean wantState) {
         // Rebuilt from the captured snapshot, so the arithmetic stays the kernel's.
         PositionTracker asApplied = PositionTracker.restore(u.snapshot());
-        boolean reached = true;
-        if (positionTopic != null) {
-            reached = attempt(u.eventId(), new Position(
-                    u.identity().key(), u.identity().strategyId(), u.identity().portfolioId(),
-                    u.identity().instrumentId(), u.eventTime(),
-                    asApplied.signedPosition().longValueExact(),
-                    asApplied.vwap().orElse(BigDecimal.ZERO), u.positionPoint()));
-        } else {
-            reached = false;
+        long now = publicationTime(u.eventTime());
+        Position position = !wantPosition ? null : new Position(
+                u.identity().key(), u.identity().strategyId(), u.identity().portfolioId(),
+                u.identity().instrumentId(), u.eventTime(), now,
+                asApplied.signedPosition().longValueExact(),
+                asApplied.vwap().orElse(BigDecimal.ZERO), u.positionPoint());
+        PositionState state = !wantState ? null : PositionStates.of(
+                u.identity(), asApplied, u.mark(), u.positionPoint(), u.eventTime(), now);
+        return deliver(u, position, state);
+    }
+
+    /**
+     * The time to publish under: now, or the accounting time if that is somehow later.
+     *
+     * <p>The bus refuses an event stamped before the current simulation time, which is what made
+     * a release across a tick boundary unsendable while the two times were one field. The max is
+     * a guard against a booking whose business time runs ahead of the dispatch clock -- a
+     * future-dated event, which nothing forbids -- where publishing at "now" would put
+     * publicationTime before the accounting time and break the ordering the schema promises.
+     */
+    /**
+     * Take the run's start as the clock before any event has been dispatched.
+     *
+     * <p>Without it, a point recovered from a checkpoint and re-offered by
+     * {@link #adoptRecoveredPublications()} -- which runs before the first dispatch -- would be
+     * published under the accounting time of a transition in the <em>previous</em> run, which on
+     * this run's clock is the past. The run start is the earliest moment this run can legitimately
+     * publish anything, and it is exactly what a recovered point should be offered under.
+     */
+    @Override
+    protected void onStartUp(long timeMillis) {
+        dispatchTime = Math.max(dispatchTime, timeMillis);
+    }
+
+    private long publicationTime(long accountingTime) {
+        return Math.max(dispatchTime, accountingTime);
+    }
+
+    /**
+     * Deliver one point to every configured output, and mark it published only if all of them
+     * took it.
+     *
+     * <p><b>Delivery is tracked against what is configured, not against one favoured output.</b>
+     * Three things were wrong with keying it to the compact view alone. An actor publishing only
+     * states never marked anything published, so every event it ever handled sat in
+     * {@code bookedButUnpublished()} as a gap that did not exist. An actor publishing both marked
+     * an event published when the compact view succeeded and the state did not, so a configured
+     * subscriber was silently missing points the books said had gone out. And a failed state was
+     * not retained, so it could not be repaired even once the bus recovered.
+     *
+     * <p>An actor with no outputs discharges an empty duty and is marked published: there is
+     * nobody it is owed to. Left BOOKED instead, a book-only actor would accumulate an
+     * un-clearable backlog in the ledger and an unbounded {@code unannounced} map in the manager,
+     * both describing subscribers that do not exist.
+     */
+    private boolean deliver(PositionUpdate u, Position position, PositionState state) {
+        boolean owesPosition = position != null && !attempt(position);
+        boolean owesState = state != null && !attemptState(state);
+        if (owesPosition || owesState) {
+            unpublished.add(new Pending(u, owesPosition, owesState));
+            String why = "booked but failed to publish " + u.identity().key() + " at "
+                    + u.eventTime() + " to " + undelivered(owesPosition, owesState)
+                    + ". The booking stands and the point is retained; the event remains BOOKED "
+                    + "rather than PUBLISHED, so what a subscriber is missing stays answerable.";
+            log.warn(name() + ": " + why);
+            reportAbout(Outcomes.PUBLICATION_FAILED, why, u.eventId(), u.identity(), u.eventTime());
+            return false;
         }
-        if (stateTopic != null) {
-            attemptState(PositionStates.of(u.identity(), asApplied, u.mark(), u.positionPoint(),
-                                           u.eventTime()));
-        }
-        if (reached) {
-            manager.markPublished(u.eventId());
-        }
-        return reached;
+        manager.markPublished(u.eventId());
+        return true;
+    }
+
+    private static String undelivered(boolean position, boolean state) {
+        if (position && state) return "both of its outputs";
+        return position ? "the position output" : "the state output";
     }
 
     private IngestionResult publishIfApplied(String eventId, IngestionResult r) {
@@ -313,23 +442,12 @@ public class PositionManagerActor extends AbstractActor {
         if (stateTopic == null) {
             return false;
         }
-        return manager.positionStateFor(identity, positionPoint, stateTime)
+        // Not a booking, so there is no captured state and no event to mark published: a mark
+        // revalues what is already booked, and the live tracker is exactly what is wanted.
+        return manager.positionStateFor(identity, positionPoint, stateTime,
+                                        publicationTime(stateTime))
                 .map(this::attemptState)
                 .orElse(false);
-    }
-
-    private boolean attemptState(PositionState state) {
-        try {
-            emitState(state);
-            return true;
-        } catch (RuntimeException failed) {
-            publishFailures++;
-            log.warn(name() + ": failed to publish state for " + state.accountingKey()
-                    + " at " + state.stateTime() + ": " + failed
-                    + ". A state point is a valuation snapshot rather than a booking, so it is not "
-                    + "retained for republication: the next mark or fill produces a fresher one.");
-            return false;
-        }
     }
 
     /**
@@ -374,12 +492,13 @@ public class PositionManagerActor extends AbstractActor {
             return false;    // unreachable after an applied booking, which creates the tracker
         }
         PositionTracker t = tracker.get();
-        return attempt(eventId, new Position(
+        return attempt(new Position(
                 identity.key(),
                 identity.strategyId(),
                 identity.portfolioId(),
                 identity.instrumentId(),
                 eventTime,
+                publicationTime(eventTime),
                 t.signedPosition().longValueExact(),
                 t.vwap().orElse(BigDecimal.ZERO),
                 positionPoint));
@@ -397,32 +516,56 @@ public class PositionManagerActor extends AbstractActor {
         publish(positionTopic, position);
     }
 
-    /** What a booking owes a subscriber, kept until it is delivered. */
-    private record Pending(String eventId, Position position) {}
+    /**
+     * What a booking still owes its subscribers, kept until delivered.
+     *
+     * <p>Per output, not per event: an event whose compact view went out and whose state did not
+     * owes only the state, and retrying the half that already arrived would publish it twice.
+     * Either may be null, meaning that output is not configured or already has it.
+     */
+    private record Pending(PositionUpdate update, boolean owesPosition, boolean owesState) {
+        String eventId() { return update.eventId(); }
+    }
 
     /**
-     * Publish one update, retaining it against its event if the bus refuses it.
+     * Hand one position to the bus.
      *
-     * <p>The failure handling lives here rather than in {@link #emit} so that the retained item is
-     * paired with the event that caused it: republication must be able to move that event from
-     * {@code BOOKED} to {@code PUBLISHED}, and a bare {@link Position} cannot say which event it
-     * came from.
+     * <p>Retention is not done here but in {@link #deliver}, which is the only place that knows
+     * what the whole set of configured outputs is and therefore whether anything is still owed.
      *
      * @return whether it reached the bus
      */
-    private boolean attempt(String eventId, Position position) {
+    private boolean attempt(Position position) {
         try {
             emit(position);
             return true;
         } catch (RuntimeException failed) {
             publishFailures++;
-            unpublished.add(new Pending(eventId, position));
-            String why = "booked but failed to publish " + position.accountingKey()
-                    + " at " + position.positionTime() + ": " + failed
-                    + ". The booking stands and the update is retained; the event remains BOOKED "
-                    + "rather than PUBLISHED, so what a subscriber is missing stays answerable.";
-            log.warn(name() + ": " + why);
-            reportAbout(Outcomes.PUBLICATION_FAILED, why, eventId, position);
+            log.warn(name() + ": the position output refused " + position.accountingKey()
+                    + " at " + position.positionTime() + ": " + failed);
+            return false;
+        }
+    }
+
+    /**
+     * Hand one state to the bus.
+     *
+     * <p>Retained on failure exactly as a position is. It used to be dropped, on the reasoning
+     * that a state point is a valuation snapshot the next mark supersedes -- which is true of a
+     * mark-driven point and false of a booking-driven one: a booking's state carries the cash,
+     * realized PnL and fee totals as they stood at that event, and no later point restates them
+     * as they were. Dropping those made the state stream silently skip bookings.
+     *
+     * @return whether it reached the bus
+     */
+    private boolean attemptState(PositionState state) {
+        try {
+            emitState(state);
+            return true;
+        } catch (RuntimeException failed) {
+            publishFailures++;
+            log.warn(name() + ": the state output refused " + state.accountingKey()
+                    + " at " + state.stateTime() + ": " + failed);
             return false;
         }
     }
@@ -435,7 +578,46 @@ public class PositionManagerActor extends AbstractActor {
      * point that never happened, and would lose the intermediate ones entirely.
      */
     public List<Position> unpublished() {
-        return unpublished.stream().map(Pending::position).toList();
+        List<Position> out = new ArrayList<>();
+        for (Pending p : unpublished) {
+            if (p.owesPosition()) out.add(positionOf(p.update()));
+        }
+        return out;
+    }
+
+    /** State points that were booked but never reached the bus, oldest first. A copy. */
+    public List<PositionState> unpublishedStates() {
+        List<PositionState> out = new ArrayList<>();
+        for (Pending p : unpublished) {
+            if (p.owesState()) {
+                PositionUpdate u = p.update();
+                out.add(PositionStates.of(u.identity(), PositionTracker.restore(u.snapshot()),
+                                          u.mark(), u.positionPoint(), u.eventTime(),
+                                          publicationTime(u.eventTime())));
+            }
+        }
+        return out;
+    }
+
+    /** How many points are owed to at least one configured output. */
+    public int owedCount() {
+        return unpublished.size();
+    }
+
+    /** The same point, offered again now. Only the publication time moves. */
+    private static Position republished(Position p, long now) {
+        return new Position(p.accountingKey(), p.strategyId(), p.portfolioId(), p.instrumentId(),
+                            p.positionTime(), now, p.signedPosition(), p.positionVwap(),
+                            p.positionPoint());
+    }
+
+    private Position positionOf(PositionUpdate u) {
+        PositionTracker t = PositionTracker.restore(u.snapshot());
+        return new Position(u.identity().key(), u.identity().strategyId(),
+                            u.identity().portfolioId(), u.identity().instrumentId(),
+                            u.eventTime(), publicationTime(u.eventTime()),
+                            t.signedPosition().longValueExact(),
+                            t.vwap().orElse(BigDecimal.ZERO), u.positionPoint());
     }
 
     /**
@@ -448,7 +630,12 @@ public class PositionManagerActor extends AbstractActor {
         List<java.util.Map.Entry<String, com.inventzia.pulse.data.datum.Datum>> out =
                 new ArrayList<>();
         for (Pending p : unpublished) {
-            out.add(java.util.Map.entry(p.eventId(), p.position()));
+            // The compact view only. A checkpoint carries what a restored run must re-send, and
+            // a state point is rebuilt from the manager's own recovered update rather than stored
+            // twice; what must survive is the pairing of event to owed publication.
+            if (p.owesPosition()) {
+                out.add(java.util.Map.entry(p.eventId(), positionOf(p.update())));
+            }
         }
         return out;
     }
@@ -469,7 +656,12 @@ public class PositionManagerActor extends AbstractActor {
     public int adoptRecoveredPublications() {
         int published = 0;
         for (var entry : manager.recoveredPendingPublications()) {
-            if (entry.getValue() instanceof Position p && attempt(entry.getKey(), p)) {
+            // Restamped before it goes out. A checkpoint's pending point carries the publication
+            // time of the attempt that failed, which is in the previous run; re-sending it under
+            // that time is refused as acausal on this run's clock, which would make a recovered
+            // publication permanently unsendable -- the defect the two times exist to remove.
+            if (entry.getValue() instanceof Position p
+                    && attempt(republished(p, publicationTime(p.positionTime())))) {
                 manager.markPublished(entry.getKey());
                 published++;
             }
@@ -495,13 +687,16 @@ public class PositionManagerActor extends AbstractActor {
         unpublished.clear();
         int published = 0;
         for (Pending item : pending) {
-            if (attempt(item.eventId(), item.position())) {   // re-retains on failure, in order
-                manager.markPublished(item.eventId());
+            // Only the outputs still owed, rebuilt under a fresh publication time: the accounting
+            // time is a property of the transition and does not move, while the bus time is when
+            // this attempt happened, which is also what makes the attempt legal at all.
+            if (publishUpdate(item.update(), item.owesPosition(), item.owesState())) {
                 published++;
+                PositionUpdate u = item.update();
                 reportAbout(Outcomes.PUBLICATION_REPAIRED,
                             "a retained position point reached the bus on a later attempt, so "
                             + "the gap this event left is closed",
-                            item.eventId(), item.position());
+                            u.eventId(), u.identity(), u.eventTime());
             }
         }
         return published;
@@ -557,6 +752,70 @@ public class PositionManagerActor extends AbstractActor {
     // Reporting what produced no position
     // ------------------------------------------------------------------
 
+    /**
+     * What this actor does when it cannot carry out its own contract.
+     *
+     * <p>Not about bad input. A fill for an unknown instrument, a charge in the wrong currency, a
+     * distribution in a currency the instrument does not settle in: those are things feeds do,
+     * they are quarantined with a reason, and the run is expected to continue. This is about the
+     * other kind -- the kernel refusing something that should be impossible, the ledger refusing a
+     * backwards transition, the journal failing to make a booking durable. Those mean the actor is
+     * no longer doing what the rest of the system believes it is doing.
+     *
+     * <p>Until then such a failure escaped {@code onEvent} into Beacon, which swallows it: the
+     * engine carried on dispatching to an actor whose books had stopped being trustworthy, and the
+     * only trace was a log line. That is the worst of the options, because it looks like success.
+     */
+    public enum FailurePolicy {
+        /**
+         * Report it and carry on. Appropriate where the accounting is advisory and an incomplete
+         * set of books is better than none.
+         */
+        CONTINUE,
+
+        /**
+         * Stop booking. The books are frozen at the last state that was arrived at properly,
+         * every later event is refused, and the condition is counted, logged and published as an
+         * {@code ACTOR_FAILED} outcome.
+         *
+         * <p>The default, because this is an accounting actor: books that stop are a problem
+         * somebody fixes, while books that keep moving after an internal failure are a problem
+         * nobody sees until they are reconciled against something else.
+         *
+         * <p><b>This is as far as finance can take it.</b> Halting stops this actor; it does not
+         * stop the run, because Beacon has no way yet for an essential actor to fail a run (the
+         * D5 prerequisite). The difference matters and is not papered over: downstream actors keep
+         * running and will see no further positions, which is why the halt is published rather
+         * than only logged. When essential-actor propagation exists, this is the condition to
+         * raise to it.
+         */
+        HALT
+    }
+
+    private final FailurePolicy failurePolicy;
+    private RuntimeException failure;
+    private long refusedWhileHalted;
+
+    /** The failure that halted this actor, if one did. */
+    public java.util.Optional<RuntimeException> failure() {
+        return java.util.Optional.ofNullable(failure);
+    }
+
+    /** Whether this actor has stopped booking because of an internal failure. */
+    public boolean isHalted() {
+        return failure != null && failurePolicy == FailurePolicy.HALT;
+    }
+
+    /** How many events were refused because the actor had halted. */
+    public long refusedWhileHaltedCount() {
+        return refusedWhileHalted;
+    }
+
+    /** The policy in force. */
+    public FailurePolicy failurePolicy() {
+        return failurePolicy;
+    }
+
     /** The outcome codes, which are the published contract of {@link EventOutcome#outcome()}. */
     public static final class Outcomes {
         public static final String QUARANTINED = "QUARANTINED";
@@ -565,6 +824,10 @@ public class PositionManagerActor extends AbstractActor {
         public static final String PUBLICATION_REPAIRED = "PUBLICATION_REPAIRED";
         public static final String QUOTE_REFUSED = "QUOTE_REFUSED";
         public static final String UNHANDLED = "UNHANDLED";
+        /** The actor failed internally and, under HALT, has stopped booking. */
+        public static final String ACTOR_FAILED = "ACTOR_FAILED";
+        /** An event arrived after the actor had halted, and was not booked. */
+        public static final String REFUSED_WHILE_HALTED = "REFUSED_WHILE_HALTED";
 
         private Outcomes() {}
     }
@@ -625,10 +888,14 @@ public class PositionManagerActor extends AbstractActor {
      * the position, and the event's own type and source from the ledger where it still holds
      * them, so a report about a failed publication says as much as one about a refusal.
      */
-    private void reportAbout(String outcome, String detail, String eventId, Position position) {
+    private void reportAbout(String outcome, String detail, String eventId,
+                             AccountingIdentity identity, long accountingTime) {
         if (outcomeTopic == null) {
             return;
         }
+        // The publication outcomes have no incoming payload to read an identity from: by then the
+        // event has become a point, and the original is in the ledger. The identity comes from
+        // the update; the event's own type and source from the ledger, which still holds them.
         Datum original = manager.ledger().payloadOf(eventId).orElse(null);
         String typeId = null, sourceId = null;
         if (original instanceof Execution e) {
@@ -640,9 +907,9 @@ public class PositionManagerActor extends AbstractActor {
         }
         emitOutcomeSafely(new EventOutcome(
                 name(), dispatchTime, outcome, detail,
-                blankToNull(eventId), position.positionTime(), typeId, sourceId,
-                blankToNull(position.accountingKey()), blankToNull(position.strategyId()),
-                blankToNull(position.portfolioId()), blankToNull(position.instrumentId())));
+                blankToNull(eventId), accountingTime, typeId, sourceId,
+                blankToNull(identity.key()), blankToNull(identity.strategyId()),
+                blankToNull(identity.portfolioId()), blankToNull(identity.instrumentId())));
     }
 
     private static String blankToNull(String s) {

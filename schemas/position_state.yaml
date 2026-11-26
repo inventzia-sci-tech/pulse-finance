@@ -66,10 +66,32 @@ properties:
     type: integer
     format: int64
     description: >
-      The time this state describes, in epoch milliseconds: the business time of the event that
-      produced it, never a clock reading. The original called this datumTime and derived its date
-      and timeUtc fields from it, which are dropped here for that reason.
-    x-datum-time: true
+      The accounting time: when this state held, in epoch milliseconds. For a point driven by a
+      booking it is the event's business time; for one driven by a new mark it is the quote's
+      observation time, which is the moment the valuation became true.
+
+      WHY THERE ARE TWO TIMES ON THIS MESSAGE. stateTime is when the position held; the
+      publication time is when this message was put on the bus. They are the same for a point
+      published as it is booked, and they differ exactly when something was delayed: an event held
+      waiting for its instrument description is booked when the description arrives, and a point
+      retained through a failed publication reaches the bus later still. The old A_Datum
+      distinguished datumTime from publish and receive time for the same reason, and collapsing
+      them here cost more than the field saved.
+
+      One of the two has to be the routing time, and it has to be this one. The bus refuses an
+      event stamped before the current simulation time, so a point published under the accounting
+      time of a transition that happened earlier is not merely confusing, it cannot be published
+      at all: a release across a tick boundary was booked, retained and permanently unsendable.
+      Routing on the publication time makes it sendable; carrying the accounting time as an
+      ordinary field means nothing is lost by doing so.
+
+  publicationTime:
+    type: integer
+    format: int64
+    description: >
+      The routing time: when this message was published, in epoch milliseconds. At or after
+      stateTime, never before. See stateTime for why the two are separate.
+    x-datum-time: true                   # routing time: when this message was published
 
   strategyId:
     type: string
@@ -267,6 +289,7 @@ properties:
       New. Null unless valuationStatus is AVAILABLE, for the same reason as gross.
 
 required:
+  - publicationTime
   - accountingKey
   - stateTime
   - strategyId

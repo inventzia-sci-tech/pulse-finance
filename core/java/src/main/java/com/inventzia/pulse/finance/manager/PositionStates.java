@@ -59,7 +59,8 @@ public final class PositionStates {
      * @param mark the mark in force, or {@code null} for an unvalued position
      */
     public static PositionState of(AccountingIdentity identity, PositionTracker tracker,
-                                   Mark mark, String positionPoint, long stateTime) {
+                                   Mark mark, String positionPoint, long stateTime,
+                                   long publicationTime) {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(tracker, "tracker");
         Objects.requireNonNull(positionPoint, "positionPoint");
@@ -82,6 +83,7 @@ public final class PositionStates {
         return new PositionState(
                 identity.key(),
                 stateTime,
+                publicationTime,
                 identity.strategyId(),
                 identity.portfolioId(),
                 identity.instrumentId(),

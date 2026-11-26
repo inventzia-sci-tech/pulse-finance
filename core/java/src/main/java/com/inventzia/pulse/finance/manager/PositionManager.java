@@ -541,9 +541,11 @@ public final class PositionManager {
      * which is the distinction between unavailable and zero that the legacy type could not make.
      */
     public Optional<PositionState> positionStateFor(AccountingIdentity identity,
-                                                    String positionPoint, long stateTime) {
+                                                    String positionPoint, long stateTime,
+                                                    long publicationTime) {
         return trackerFor(identity).map(t -> PositionStates.of(
-                identity, t, marks.get(identity.instrumentId()), positionPoint, stateTime));
+                identity, t, marks.get(identity.instrumentId()), positionPoint, stateTime,
+                publicationTime));
     }
 
     /** Every identity holding a position in this instrument, so a new mark can revalue them. */
@@ -872,22 +874,28 @@ public final class PositionManager {
         if (drift.isPresent()) return drift.get();
 
         PositionTracker tracker = trackerFor(identity, spec.get());
-        IngestionResult result = book(h, a, identity, PositionUpdate.CORPORATE_ACTION,
-                    () -> tracker.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId()));
-        if (result.wasApplied()) {
+        // Withdrawing the valuation is PART of applying the split, not a step after it, because
+        // book() captures the update at the end of this supplier: the point the split produces
+        // must carry the new quantity and no mark. Done afterwards instead, the capture read the
+        // mark that was still in force and the published state valued the post-split quantity at
+        // the pre-split price, announcing invented profit as AVAILABLE -- the very thing the
+        // withdrawal exists to prevent, surviving in the one place anybody would read it.
+        return book(h, a, identity, PositionUpdate.CORPORATE_ACTION, () -> {
+            if (!tracker.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId())) {
+                return false;
+            }
             // The mark is a price per unit, and the unit just changed. Keeping it reported 200
-            // units still marked at the pre-split 10, announcing 1,000 of unrealized profit as
-            // AVAILABLE, which is invented. Nor is there an exact adjusted mark to compute:
-            // dividing the old price by the ratio presumes the market agrees, and the inverse of
-            // a 3-for-1 does not terminate. So valuation is withdrawn until a quote arrives in
-            // post-split terms, and the position reports NO_QUOTE meanwhile, which is the
-            // distinction valuationStatus exists to make.
+            // units still marked at the pre-split 10, which is invented. Nor is there an exact
+            // adjusted mark to compute: dividing the old price by the ratio presumes the market
+            // agrees, and the inverse of a 3-for-1 does not terminate. So valuation is withdrawn
+            // until a quote arrives in post-split terms, and the position reports NO_QUOTE
+            // meanwhile, which is the distinction valuationStatus exists to make.
             marks.remove(a.instrumentId());
             // And the floor, which outlives the mark: removing the mark alone discarded the
             // markTime the staleness rule reads, so the pre-split quote became acceptable again.
             valuationFloor.merge(a.instrumentId(), a.eventTime(), Math::max);
-        }
-        return result;
+            return true;
+        });
     }
 
     /**

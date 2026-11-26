@@ -238,13 +238,13 @@ class CorporateActionTest {
                 "ACME", 1_150L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
                 null, null, null));
 
-        var before = m.positionStateFor(EQ, "ID_MARK", 1_150L).orElseThrow();
+        var before = m.positionStateFor(EQ, "ID_MARK", 1_150L, 1_150L).orElseThrow();
         assertThat(before.valuationStatus()).isEqualTo("AVAILABLE");
         assertThat(before.unrealizedPnl()).isEqualByComparingTo(BigDecimal.ZERO);
 
         assertThat(m.accept(split("ca-1", 1, 2)).wasApplied()).isTrue();
 
-        var after = m.positionStateFor(EQ, "CACT", 1_200L).orElseThrow();
+        var after = m.positionStateFor(EQ, "CACT", 1_200L, 1_200L).orElseThrow();
         assertThat(after.signedPosition()).isEqualTo(200L);
         assertThat(after.valuationStatus())
                 .as("withdrawn: there is no exact adjusted mark to compute, and the inverse of a "
@@ -258,7 +258,7 @@ class CorporateActionTest {
         m.accept(new com.inventzia.pulse.finance.schemas.marketdata.Quote(
                 "ACME", 1_300L, "feed", "USD", new BigDecimal("5"), new BigDecimal("5"),
                 null, null, null));
-        var revalued = m.positionStateFor(EQ, "ID_MARK", 1_300L).orElseThrow();
+        var revalued = m.positionStateFor(EQ, "ID_MARK", 1_300L, 1_300L).orElseThrow();
         assertThat(revalued.valuationStatus()).isEqualTo("AVAILABLE");
         assertThat(revalued.markPrice()).isEqualByComparingTo(new BigDecimal("5"));
         assertThat(revalued.unrealizedPnl())
@@ -633,7 +633,7 @@ class CorporateActionTest {
                 "ACME", 1_300L, "feed", "USD", new BigDecimal("10"), new BigDecimal("10"),
                 null, null, null));
 
-        var state = m.positionStateFor(EQ, "CACT", 1_300L).orElseThrow();
+        var state = m.positionStateFor(EQ, "CACT", 1_300L, 1_300L).orElseThrow();
         assertThat(state.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
         assertThat(state.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
         assertThat(state.cumulativeGrossPnl())

@@ -28,7 +28,7 @@ class Position(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.Position"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "accounting_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "position_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     accounting_key: str = Field(alias="accountingKey")
     """The routing key: the canonical encoding of the accounting identity triple (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost and EventVoid carry. See AccountingIdentity for the encoding.
@@ -42,7 +42,12 @@ Carried as its own field rather than only folded into accountingKey, so a consum
     """Instrument identifier, and one component of the accounting identity. No longer the routing key: see accountingKey above.
 The old position manager keyed its trackers by the fill's datum key, falling back to the fill's instrument id when the key was not a known security for the strategy. Here identity and routing are the same explicit triple, so no fallback is needed"""
     position_time: int = Field(alias="positionTime")
-    """Time characterizing this position, in epoch milliseconds. The old A_Datum called this datumTime and distinguished it from publish and receive time"""
+    """The accounting time: when this position held, in epoch milliseconds. The business time of the event that produced the point, so two points are ordered by when they happened rather than by when anybody was told.
+WHY THERE ARE TWO TIMES ON THIS MESSAGE. positionTime is when the position held; the publication time is when this message was put on the bus. They are the same for a point published as it is booked, and they differ exactly when something was delayed: an event held waiting for its instrument description is booked when the description arrives, and a point retained through a failed publication reaches the bus later still. The old A_Datum distinguished datumTime from publish and receive time for the same reason, and collapsing them here cost more than the field saved.
+One of the two has to be the routing time, and it has to be this one. The bus refuses an event stamped before the current simulation time, so a point published under the accounting time of a transition that happened earlier is not merely confusing, it cannot be published at all: a release across a tick boundary was booked, retained and permanently unsendable. Routing on the publication time makes it sendable; carrying the accounting time as an ordinary field means nothing is lost by doing so"""
+    publication_time: int = Field(alias="publicationTime")
+    """The routing time: when this message was published, in epoch milliseconds. At or after positionTime, never before.
+A republished point keeps its positionTime and takes a new publicationTime, so a retry is visibly a retry rather than a second position at a second moment"""
     signed_position: int = Field(alias="signedPosition")
     """Signed position size. Positive long, negative short, zero flat. An int64 exactly as the original, which forecloses fractional quantities; widening it would be a wire version bump, so it is a decision rather than an oversight"""
     position_vwap: Decimal = Field(alias="positionVwap")
@@ -60,4 +65,4 @@ A string rather than an enum because pulse-data's manifest normaliser and genera
 
     @property
     def datum_time(self) -> int:
-        return self.position_time
+        return self.publication_time

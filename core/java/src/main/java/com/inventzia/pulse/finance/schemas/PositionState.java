@@ -37,6 +37,7 @@ import org.jspecify.annotations.Nullable;
 public record PositionState(
     @JsonProperty(value = "accountingKey", required = true) String accountingKey,
     @JsonProperty(value = "stateTime", required = true) long stateTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "strategyId", required = true) String strategyId,
     @JsonProperty(value = "portfolioId", required = true) String portfolioId,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
@@ -85,8 +86,8 @@ public record PositionState(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "accountingKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "stateTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return accountingKey; }
-    @Override public long   getDatumTime() { return stateTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

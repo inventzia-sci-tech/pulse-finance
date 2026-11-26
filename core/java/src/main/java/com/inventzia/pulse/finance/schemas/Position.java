@@ -59,6 +59,7 @@ public record Position(
     @JsonProperty(value = "portfolioId", required = true) String portfolioId,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
     @JsonProperty(value = "positionTime", required = true) long positionTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "signedPosition", required = true) long signedPosition,
     @JsonProperty(value = "positionVwap", required = true) BigDecimal positionVwap,
     @JsonProperty(value = "positionPoint", required = true) String positionPoint
@@ -79,8 +80,8 @@ public record Position(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "accountingKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "positionTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return accountingKey; }
-    @Override public long   getDatumTime() { return positionTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }
