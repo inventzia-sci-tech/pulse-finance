@@ -43,7 +43,8 @@ class PositionFeed(BeaconGateway):
         for when, size, vwap in ROWS:
             yield "finance.positions", Position(
                 accountingKey=KEY, strategyId=STRATEGY, portfolioId=PORTFOLIO,
-                instrumentId=INSTRUMENT, positionTime=when, signedPosition=size,
+                instrumentId=INSTRUMENT, positionTime=when, publicationTime=when,
+                signedPosition=size,
                 positionVwap=vwap, positionPoint="ID_TRD")
 
 

@@ -168,7 +168,7 @@ from inventzia.pulse.finance.schemas.position import Position
 
 VWAP = Decimal("68.47")
 sent = Position(accountingKey="alpha|book1|CL", strategyId="alpha", portfolioId="book1",
-                instrumentId="CL", positionTime=1283630000000,
+                instrumentId="CL", positionTime=1283630000000, publicationTime=1283630000500,
                 signedPosition=100, positionVwap=VWAP, positionPoint="ID_TRD")
 
 # 1. Python -> wire
@@ -183,13 +183,17 @@ received = codec.fromTaggedJson(envelope)
 assert str(received.getDatumKey()) == "alpha|book1|CL", received.getDatumKey()
 assert str(received.strategyId()) == "alpha", received.strategyId()
 assert Decimal(str(received.positionVwap())) == VWAP, received.positionVwap()
+# Two distinct times cross intact, and the routing time is the publication time.
+assert int(received.positionTime()) == 1283630000000, received.positionTime()
+assert int(received.publicationTime()) == 1283630000500, received.publicationTime()
+assert int(received.getDatumTime()) == 1283630000500, received.getDatumTime()
 
 # 3. Java derives a new datum and sends it back
 PositionJ = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
 BigDecimal = jpype.JClass("java.math.BigDecimal")
 derived = PositionJ(received.accountingKey(), received.strategyId(), received.portfolioId(),
                     received.instrumentId(), received.positionTime(),
-                    jpype.JLong(-50), received.positionVwap().add(BigDecimal("0.01")), "EOD")
+                    received.publicationTime(), jpype.JLong(-50), received.positionVwap().add(BigDecimal("0.01")), "EOD")
 back = str(codec.toTaggedJson(derived))
 
 # 4. wire -> Python
@@ -199,6 +203,8 @@ assert decoded.instrument_id == "CL"
 assert decoded.signed_position == -50
 assert decoded.position_vwap == Decimal("68.48"), decoded.position_vwap
 assert decoded.position_point == "EOD"
+assert decoded.position_time == 1283630000000, decoded.position_time
+assert decoded.publication_time == 1283630000500, decoded.publication_time
 print("EVENT ROUND TRIP EXACT", decoded.position_vwap)
 """)
     assert out.returncode == 0, out.stderr
@@ -249,7 +255,7 @@ BigDecimal = jpype.JClass("java.math.BigDecimal")
 Position = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
 Widget = jpype.JClass("com.acme.telemetry.schemas.WidgetReading")
 pos = Position("alpha|book1|CL", "alpha", "book1", "CL",
-               jpype.JLong(1), jpype.JLong(-5), BigDecimal("68.47"), "EOD")
+               jpype.JLong(1), jpype.JLong(1), jpype.JLong(-5), BigDecimal("68.47"), "EOD")
 wid = Widget("W-1", jpype.JLong(2), BigDecimal("0.000000000001"))
 assert Decimal(str(pos.positionVwap())) == Decimal("68.47")
 assert Decimal(str(wid.value())) == Decimal("0.000000000001")
