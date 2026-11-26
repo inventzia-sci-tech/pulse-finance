@@ -54,11 +54,13 @@ jobs:
       - name: Version metadata is consistent across Maven and Python
         run: python scripts/check_versions.py
 
+      # test_generated_bindings imports the bindings, which need pydantic and pulse-data, so it
+      # runs in generator-pin, where pulse-data is checked out at the pinned revision.
       - name: Test suite (fixtures + installation guards)
         run: |
           set -euo pipefail
           pip install -q pytest
-          python -m pytest tests/ -q
+          python -m pytest tests/ -q --ignore=tests/test_generated_bindings.py
 
   # ---------------------------------------------------------------------------
   # Generator reproducibility. Distinct from SPI compatibility: two generator
@@ -99,6 +101,13 @@ jobs:
         env:
           PULSE_DATA_GENERATORS: ${{ github.workspace }}/pulse-data/schemas/schemas-generators
         run: ./pulse-finance/regen.sh --check
+
+      # After the check, so importing the bindings cannot disturb the comparison.
+      - name: Every committed binding imports, and every schema is safe to generate from
+        run: |
+          set -euo pipefail
+          pip install -q pytest ./pulse-data
+          python -m pytest pulse-finance/tests/test_generated_bindings.py -q
 
   # ---------------------------------------------------------------------------
   # The Java module, including the accounting kernel against the shared fixtures.
