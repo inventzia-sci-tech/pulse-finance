@@ -31,6 +31,7 @@ this decision".
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -332,6 +333,13 @@ finally:
     assert "DAMAGED ARTIFACT REFUSED" in out.stdout
 
 
+def _path_without(tool: str) -> str:
+    """The inherited PATH minus every directory that contains *tool*."""
+    return os.pathsep.join(
+        d for d in os.environ.get("PATH", "").split(os.pathsep)
+        if d and shutil.which(tool, path=d) is None)
+
+
 def test_the_happy_path_needs_no_maven_and_no_checkout_path(clean_install):
     """Maven removed from PATH, JDK kept: ``start_jvm()`` must still succeed.
 
@@ -358,10 +366,11 @@ import jpype
 assert jpype.isJVMStarted()
 print("STARTED WITHOUT MAVEN", len(jars))
 """,
-        # PATH stripped to the system directories, so Maven is gone. The JDK does not need to
-        # be on PATH: JPype locates the JVM through JAVA_HOME, which is inherited. Adding the
-        # JDK's bin back would reinstate Maven, since the `pulse` env ships both in one directory.
-        env_extra={"PATH": "/usr/bin:/bin"},
+        # PATH with every directory holding an `mvn` removed, found rather than assumed: the
+        # `pulse` env ships Maven beside the JDK, and GitHub's ubuntu image installs it in
+        # /usr/bin, so no fixed list of "system directories" is Maven-free everywhere. The JDK
+        # does not need to be on PATH: JPype locates the JVM through JAVA_HOME, which is inherited.
+        env_extra={"PATH": _path_without("mvn")},
     )
     assert out.returncode == 0, (out.stdout, out.stderr)
     assert "STARTED WITHOUT MAVEN" in out.stdout
