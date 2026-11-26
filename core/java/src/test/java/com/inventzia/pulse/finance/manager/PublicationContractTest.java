@@ -341,6 +341,57 @@ class PublicationContractTest {
     }
 
     @Test
+    void anExplicitRetryCannotBookWhileHalted() {
+        // A halt that covered only the feed was not a halt at all: an operator releasing a held
+        // event booked straight through a latch that said the books had stopped, which is worse
+        // than not halting, because the latch is what anybody looking would trust. Measured
+        // before the guard: halted=true, and retry("split") doubled the position from 10 to 20.
+        Breaking a = new Breaking(PositionManagerActor.FailurePolicy.HALT);
+        a.onEvent(INSTRUMENTS, instrument(1_000L));
+        a.onEvent(ACTIONS, split("split", 1_100L));       // held: no position in CL yet
+        a.onEvent(FILLS, fill("f1", 10, 1_200L));
+        assertThat(a.manager().quarantine().isHeld("split")).isTrue();
+
+        a.setBreaking(true);
+        a.onEvent(FILLS, misdenominated("bad", 1_300L));  // quarantine -> onNotApplied throws
+        a.setBreaking(false);
+        assertThat(a.isHalted()).isTrue();
+
+        assertThat(a.retry("split")).isEmpty();
+        assertThat(a.retryAll()).isZero();
+
+        assertThat(a.manager().trackerFor(CL_ALPHA).orElseThrow().signedPosition())
+                .as("the split did not apply, so the books stand where the halt left them")
+                .isEqualByComparingTo(new BigDecimal("10"));
+        assertThat(a.manager().quarantine().isHeld("split"))
+                .as("and it is still held, for whoever resolves the halt").isTrue();
+        assertThat(a.refusedWhileHaltedCount()).isEqualTo(2);
+    }
+
+    @Test
+    void publicationRepairIsStillAllowedWhileHalted() {
+        // Deliberately not covered by the guard: republishing moves nothing in the books, it
+        // finishes delivering points already booked. Refusing it would freeze the books and
+        // leave subscribers permanently behind them, which helps nobody.
+        Breaking a = new Breaking(PositionManagerActor.FailurePolicy.HALT);
+        a.onEvent(INSTRUMENTS, instrument(1_000L));
+        a.failing = true;
+        a.onEvent(FILLS, fill("f1", 10, 1_100L));         // booked, publication refused
+        a.failing = false;
+        assertThat(a.owedCount()).isOne();
+
+        a.setBreaking(true);
+        a.onEvent(FILLS, misdenominated("bad", 1_300L));
+        a.setBreaking(false);
+        assertThat(a.isHalted()).isTrue();
+
+        assertThat(a.republishUnpublished()).as("the gap is closed even though booking stopped")
+                .isOne();
+        assertThat(a.positions).hasSize(1);
+        assertThat(a.manager().bookedButUnpublished()).isEmpty();
+    }
+
+    @Test
     void quarantiningBadInputIsNotAnInternalFailure() {
         // The distinction the policy rests on. A fill for an unknown instrument is a thing feeds
         // do; halting on it would stop the books over a message that was handled correctly.

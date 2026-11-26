@@ -272,20 +272,57 @@ class RecoveryEquivalenceTest {
         m.accept(cl(1_000L));
         m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
 
-        com.inventzia.pulse.finance.schemas.Position retained =
-                new com.inventzia.pulse.finance.schemas.Position(
-                        CL_ALPHA.key(), "alpha", "book1", "CL", 1_100L, 1_100L, 10L,
-                        new BigDecimal("50"), "ID_TRD");
+        // The obligation, not the built point: which outputs this event still owes. The point
+        // itself is rebuilt from the unannounced update the checkpoint already carries, so
+        // storing it here too would be a second copy that could disagree with the first.
         Path file = dir.resolve("manager.json");
-        m.checkpoint(List.of(java.util.Map.<String, Datum>entry("ev-1", retained))).writeTo(file);
+        m.checkpoint(List.of(new ManagerCheckpoint.PendingPublication("ev-1", true, true)))
+                .writeTo(file);
 
         PositionManager restored = PositionManager.restore(
                 ManagerCheckpoint.readFrom(file), new EventJournal(jp));
 
-        assertThat(restored.recoveredPendingPublications()).hasSize(1);
-        assertThat(restored.recoveredPendingPublications().get(0).getValue())
-                .as("the original immutable update, not a snapshot of today's state")
-                .isEqualTo(retained);
+        assertThat(restored.recoveredPendingPublications()).containsOnlyKeys("ev-1");
+        ManagerCheckpoint.PendingPublication owed =
+                restored.recoveredPendingPublications().get("ev-1");
+        assertThat(owed.owesPosition()).isTrue();
+        assertThat(owed.owesState()).as("and the state obligation survives, which it did not")
+                .isTrue();
+    }
+
+    @Test
+    void aVersionTwoCheckpointReadsItsPendingAsAPositionObligation(@TempDir Path dir)
+            throws Exception {
+        // Version 2 stored a serialised compact position per owed event and nothing else, which
+        // is precisely the bug it had: it could say "the position output is owed" and could not
+        // say "the state output is owed". So a v2 entry means the position was outstanding and
+        // says nothing about the state, and that is how it is read. A migration rather than a
+        // break, because the missing field has exactly one possible value.
+        Path jp = dir.resolve("v2.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint(List.of(new ManagerCheckpoint.PendingPublication("ev-1", true, true)))
+                .writeTo(file);
+
+        // Rewritten as version 2 would have had it: a serialised position, no flags.
+        String v2 = java.nio.file.Files.readString(file)
+                .replace("\"version\" : 3", "\"version\" : 2")
+                .replaceAll("(?s)\\{\\s*\"eventId\" : \"ev-1\",\\s*\"owesPosition\" : true,"
+                            + "\\s*\"owesState\" : true\\s*\\}",
+                            "{ \"eventId\" : \"ev-1\", \"position\" : \"{}\" }");
+        java.nio.file.Files.writeString(file, v2);
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        ManagerCheckpoint.PendingPublication owed =
+                restored.recoveredPendingPublications().get("ev-1");
+        assertThat(owed).as("the v2 entry is read, not refused").isNotNull();
+        assertThat(owed.owesPosition()).isTrue();
+        assertThat(owed.owesState()).as("v2 could not record a state obligation").isFalse();
     }
 
     @Test
@@ -499,7 +536,7 @@ class RecoveryEquivalenceTest {
         m.checkpoint().writeTo(file);
         ManagerCheckpoint read = ManagerCheckpoint.readFrom(file);
 
-        assertThat(read.version()).isEqualTo(2);
+        assertThat(read.version()).isEqualTo(ManagerCheckpoint.CURRENT_VERSION);
         PositionSnapshot snap = read.accounting().get(CL_ALPHA.key());
         assertThat(snap.cumulativeIncome()).isEqualByComparingTo(new BigDecimal("1000"));
         assertThat(snap.cumulativeWithholding()).isEqualByComparingTo(new BigDecimal("150"));
@@ -519,7 +556,8 @@ class RecoveryEquivalenceTest {
 
         // Rewrite as a version-1 file: version 1, and the two accumulators absent entirely.
         String json = Files.readString(file)
-                .replace("\"version\" : 2", "\"version\" : 1")
+                .replace("\"version\" : " + ManagerCheckpoint.CURRENT_VERSION,
+                         "\"version\" : 1")
                 .replaceAll("\\s*\"cumulativeIncome\" : [^,]+,", "")
                 .replaceAll("\\s*\"cumulativeWithholding\" : [^,]+,", "");
         assertThat(json).doesNotContain("cumulativeIncome");

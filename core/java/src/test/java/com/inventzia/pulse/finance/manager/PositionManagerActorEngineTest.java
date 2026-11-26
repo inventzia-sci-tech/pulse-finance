@@ -21,6 +21,7 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
@@ -65,6 +66,7 @@ class PositionManagerActorEngineTest {
     private static final Topic<Instrument> INSTRUMENTS = new Topic<>("instruments", Instrument.class);
     private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
     private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
+    private static final Topic<PositionState> STATES = new Topic<>("states", PositionState.class);
     private static final Topic<CorpAction> ACTIONS = new Topic<>("actions", CorpAction.class);
     private static final Topic<Quote> QUOTES = new Topic<>("quotes", Quote.class);
 
@@ -388,6 +390,135 @@ class PositionManagerActorEngineTest {
         assertThat(manager.manager().stateOf("ev-held")).contains(EventState.PUBLISHED);
     }
 
+    // ------------------------------------------------------------------
+    // Recovery, into a real engine with both outputs
+    // ------------------------------------------------------------------
+
+    @Test
+    void anEventThatOwedBothOutputsIsRecoveredToBothOfThem(@TempDir Path dir) throws Exception {
+        Recovered r = crashAndRecover(dir, true, true);
+
+        assertThat(r.positions).as("the position it never delivered").hasSize(1);
+        assertThat(r.states).as("and the state, which used to be dropped in silence").hasSize(1);
+        assertThat(r.positions.get(0).positionTime()).isEqualTo(FILL_AT);
+        assertThat(r.positions.get(0).publicationTime())
+                .as("offered under the recovering run's clock").isGreaterThanOrEqualTo(r.startedAt);
+        assertThat(r.states.get(0).stateTime()).isEqualTo(FILL_AT);
+        assertThat(r.states.get(0).publicationTime()).isGreaterThanOrEqualTo(r.startedAt);
+        assertThat(r.manager.bookedButUnpublished()).isEmpty();
+        assertThat(r.manager.unannouncedUpdates()).isEmpty();
+        assertThat(r.owed).isZero();
+    }
+
+    @Test
+    void anEventThatOwedOnlyTheStateIsNotSentTwiceToThePosition(@TempDir Path dir)
+            throws Exception {
+        // The compact view arrived in the first run. Recovery used to publish both, so a
+        // subscriber that had already been told got told again -- a second position point at a
+        // second moment for one booking.
+        Recovered r = crashAndRecover(dir, false, true);
+
+        assertThat(r.positions).as("already delivered before the crash, so not re-sent").isEmpty();
+        assertThat(r.states).hasSize(1);
+        assertThat(r.states.get(0).stateTime()).isEqualTo(FILL_AT);
+        assertThat(r.states.get(0).publicationTime()).isGreaterThanOrEqualTo(r.startedAt);
+        assertThat(r.manager.bookedButUnpublished()).isEmpty();
+        assertThat(r.owed).isZero();
+    }
+
+    /** What a recovering engine delivered. */
+    private record Recovered(List<Position> positions, List<PositionState> states,
+                             PositionManager manager, int owed, long startedAt) {}
+
+    private static final long FILL_AT = FIRST_BEAT;
+
+    /**
+     * Book one fill with the named outputs refusing it, checkpoint, then restore into a second
+     * running engine that publishes both, and report what that engine delivered.
+     */
+    private Recovered crashAndRecover(Path dir, boolean failPosition, boolean failState)
+            throws Exception {
+        PositionManager first = new PositionManager();
+        first.attachJournal(new EventJournal(dir.resolve("j.jsonl")));
+        Refusing actor = new Refusing("positions", first, failPosition, failState);
+        actor.onEvent(INSTRUMENTS, new Instrument("CL", 1_000L, "FUT", "USD", BigDecimal.ONE, 0,
+                                                  2, "NYMEX", null, "Energy", "Crude", "WTI"));
+        actor.onEvent(FILLS, oneFill());
+
+        assertThat(actor.owedCount()).as("the crash leaves something owed").isOne();
+        Path file = dir.resolve("manager.json");
+        first.checkpoint(actor.pendingForCheckpoint()).writeTo(file);
+        first.journal().orElseThrow().close();
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("j.jsonl")));
+
+        long start = FILL_AT + 50_000L;
+        long end = start + 40_000L;
+        MultiClientEngine engine = new MultiClientEngine("recovery", start, end);
+        HeartBeatGateway beat = new HeartBeatGateway("beat", BEATS, "B", BEAT_PERIOD,
+                                                     start + 1_000L, start, end);
+        Adopting adopting = new Adopting("positions", restored);
+        Capturer capturer = new Capturer("capturer");
+
+        engine.registerPublisher(beat, BEATS, List.of("B"));
+        engine.registerActor(adopting, Map.of(BEATS, List.of("B")),
+                Map.of(POSITIONS, List.of(ALPHA.key()), STATES, List.of(ALPHA.key())), true);
+        engine.registerActor(capturer,
+                Map.of(POSITIONS, List.of(ALPHA.key()), STATES, List.of(ALPHA.key())), Map.of());
+
+        Thread engineThread = new Thread(engine, "engine");
+        engineThread.start();
+        RunUtils.awaitStatus(engine, GatewayStatus.STARTED, 5_000);
+        new Thread(beat, "beat").start();
+        engineThread.join(20_000);
+
+        return new Recovered(List.copyOf(capturer.received), List.copyOf(capturer.states),
+                             restored, adopting.owedCount(), start);
+    }
+
+    private static Execution oneFill() {
+        return new Execution(ALPHA.key(), FILL_AT, "ev-owed", "CL", "alpha", "book1", "ibkr",
+                             "BUY", 10L, new BigDecimal("50"), "USD", "v",
+                             null, null, null, null, null, null, null, null, null);
+    }
+
+    /** Refuses the named outputs, so the first run ends owing exactly those. */
+    private static final class Refusing extends PositionManagerActor {
+        private final boolean failPosition;
+        private final boolean failState;
+
+        Refusing(String name, PositionManager m, boolean failPosition, boolean failState) {
+            super(name, m, POSITIONS, STATES);
+            this.failPosition = failPosition;
+            this.failState = failState;
+        }
+
+        @Override protected void emit(Position p) {
+            if (failPosition) throw new IllegalStateException("position output unavailable");
+        }
+
+        @Override protected void emitState(PositionState s) {
+            if (failState) throw new IllegalStateException("state output unavailable");
+        }
+    }
+
+    /** Discharges what the previous run owed, on its first beat, on a running bus. */
+    private static final class Adopting extends PositionManagerActor {
+        private boolean done;
+
+        Adopting(String name, PositionManager m) { super(name, m, POSITIONS, STATES); }
+
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            super.onEvent(topic, payload);
+            if (!done) {
+                done = true;
+                adoptRecoveredPublications();
+            }
+        }
+    }
+
     /** Publishes a fill on one tick and the instrument it needs on the next. */
     private static final class LateInstrument extends AbstractActor {
         private int step;
@@ -526,6 +657,7 @@ class PositionManagerActorEngineTest {
     /** Receives published positions, recording the routing key the engine delivered them under. */
     private static final class Capturer extends AbstractActor {
         final List<Position> received = new CopyOnWriteArrayList<>();
+        final List<PositionState> states = new CopyOnWriteArrayList<>();
         final List<String> routedKeys = new CopyOnWriteArrayList<>();
 
         Capturer(String name) { super(name); }
@@ -535,6 +667,8 @@ class PositionManagerActorEngineTest {
             if (payload instanceof Position p) {
                 received.add(p);
                 routedKeys.add(p.getDatumKey());
+            } else if (payload instanceof PositionState st) {
+                states.add(st);
             }
         }
     }

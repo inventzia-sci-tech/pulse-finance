@@ -90,7 +90,7 @@ public record ManagerCheckpoint(
         List<PendingPublication> pending) {
 
     /** What this code writes. A file from a future version is refused rather than misread. */
-    public static final int CURRENT_VERSION = 2;
+    public static final int CURRENT_VERSION = 3;
 
     /**
      * The oldest version this code can read.
@@ -141,7 +141,19 @@ public record ManagerCheckpoint(
                                  String sourceId, long eventTime, String reason, String payload) {}
 
     /** A position point booked but never announced, as tagged JSON. */
-    public record PendingPublication(String eventId, String position) {}
+    /**
+     * One event whose publication a previous run did not complete, and which outputs it still
+     * owes.
+     *
+     * <p>The flags, not the built point. The point itself is rebuilt from the unannounced update
+     * this checkpoint already carries, so storing it here as well would be a second copy that
+     * could disagree with the first. What cannot be rebuilt, and what was missing, is <b>which
+     * outputs are still owed</b>: a run that stored only the compact position lost the fact that
+     * a state was outstanding, so recovery delivered the position, marked the event published and
+     * dropped the state obligation in silence -- and, when only the state had failed, stored
+     * nothing at all, so recovery published both and sent the position a second time.
+     */
+    public record PendingPublication(String eventId, boolean owesPosition, boolean owesState) {}
 
     /**
      * A booking whose position point no subscriber has seen, with the state captured when it was
@@ -186,7 +198,13 @@ public record ManagerCheckpoint(
     private static ObjectMapper mapper() {
         return new ObjectMapper()
                 .enable(SerializationFeature.INDENT_OUTPUT)   // readable: a person triages this
-                .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+                .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                // A version-2 pending record carries a serialised position this version has no
+                // field for. Refusing the file over it would turn a readable older checkpoint
+                // into an unreadable one; the version check above is what guards the cases that
+                // genuinely cannot be read.
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature
+                        .FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
     /**
@@ -221,6 +239,7 @@ public record ManagerCheckpoint(
         try {
             ManagerCheckpoint c = mapper().readValue(
                     Files.readString(path, StandardCharsets.UTF_8), ManagerCheckpoint.class);
+            c = migratePending(c);
             if (c.version() < OLDEST_READABLE_VERSION || c.version() > CURRENT_VERSION) {
                 throw new IllegalStateException(
                         "checkpoint " + path + " is version " + c.version() + ", and this code "
@@ -232,6 +251,32 @@ public record ManagerCheckpoint(
         } catch (IOException e) {
             throw new UncheckedIOException("cannot read checkpoint " + path, e);
         }
+    }
+
+    /**
+     * Read a version-2 file's pending publications as the obligation they actually recorded.
+     *
+     * <p>Version 2 stored a serialised compact position per owed event and nothing else, which is
+     * precisely the bug: it could express "the position output is owed" and could not express
+     * "the state output is owed". So a v2 entry means the position was outstanding and says
+     * nothing about the state, and that is exactly how it is read. Nothing is invented and
+     * nothing is lost, because there was nothing else in the file to lose.
+     *
+     * <p>A migration rather than a break, unlike the version-one corporate-action payload, and
+     * for the opposite reason: there a net had to be split into two terms that could not be
+     * recovered from it, while here the missing field has one possible value.
+     */
+    private static ManagerCheckpoint migratePending(ManagerCheckpoint c) {
+        if (c.version() >= 3 || c.pending().isEmpty()) {
+            return c;
+        }
+        List<PendingPublication> migrated = new ArrayList<>();
+        for (PendingPublication p : c.pending()) {
+            migrated.add(new PendingPublication(p.eventId(), true, false));
+        }
+        return new ManagerCheckpoint(c.version(), c.journalId(), c.journalPosition(),
+                                     c.accounting(), c.ledger(), c.incidents(), c.instruments(),
+                                     c.marks(), c.valuationFloors(), c.unannounced(), migrated);
     }
 
     // ------------------------------------------------------------------

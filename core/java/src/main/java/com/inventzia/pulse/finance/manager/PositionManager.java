@@ -154,7 +154,8 @@ public final class PositionManager {
      * nothing ever read them back, so retaining an unpublished update worked within one process
      * and did not survive a restart, which is the half of the guarantee that matters.
      */
-    private final List<Map.Entry<String, Datum>> recoveredPending = new java.util.ArrayList<>();
+    private final Map<String, ManagerCheckpoint.PendingPublication> recoveredPending =
+            new java.util.LinkedHashMap<>();
 
     /**
      * Updates booked but not yet announced, each holding the state captured when it was applied.
@@ -306,7 +307,8 @@ public final class PositionManager {
      * @throws IllegalStateException if no journal is attached, since a checkpoint whose boundary
      *         names no journal cannot be replayed from
      */
-    public ManagerCheckpoint checkpoint(List<Map.Entry<String, Datum>> pendingPublications) {
+    public ManagerCheckpoint checkpoint(
+            List<ManagerCheckpoint.PendingPublication> pendingPublications) {
         if (journal == null) {
             throw new IllegalStateException(
                     "cannot checkpoint without a journal: the boundary would name no journal to "
@@ -339,11 +341,8 @@ public final class PositionManager {
             instrumentRecords.add(ManagerCheckpoint.encode(i));
         }
 
-        List<ManagerCheckpoint.PendingPublication> pendingRecords = new java.util.ArrayList<>();
-        for (Map.Entry<String, Datum> e : pendingPublications) {
-            pendingRecords.add(new ManagerCheckpoint.PendingPublication(
-                    e.getKey(), ManagerCheckpoint.encode(e.getValue())));
-        }
+        List<ManagerCheckpoint.PendingPublication> pendingRecords =
+                new java.util.ArrayList<>(pendingPublications);
 
         List<ManagerCheckpoint.UnannouncedUpdate> unannouncedRecords = new java.util.ArrayList<>();
         for (PositionUpdate u : unannounced.values()) {
@@ -426,8 +425,7 @@ public final class PositionManager {
                     u.positionPoint(), u.snapshot(), u.mark()));
         }
         for (ManagerCheckpoint.PendingPublication pp : checkpoint.pending()) {
-            m.recoveredPending.add(Map.entry(pp.eventId(),
-                                             ManagerCheckpoint.decode(pp.position())));
+            m.recoveredPending.put(pp.eventId(), pp);
         }
 
         // Replay strictly after the boundary, through the ordinary entry points.
@@ -983,8 +981,8 @@ public final class PositionManager {
      * adopts these rather than recomputing from today's state, because republishing current
      * figures under an old event time would announce a position point that never occurred.
      */
-    public List<Map.Entry<String, Datum>> recoveredPendingPublications() {
-        return List.copyOf(recoveredPending);
+    public Map<String, ManagerCheckpoint.PendingPublication> recoveredPendingPublications() {
+        return Map.copyOf(recoveredPending);
     }
 
     /**

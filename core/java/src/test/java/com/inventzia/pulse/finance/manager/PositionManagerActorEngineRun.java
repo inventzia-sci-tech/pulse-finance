@@ -389,10 +389,14 @@ public final class PositionManagerActorEngineRun {
 
         // The scripted last failure is still owed, so the checkpoint has something to carry.
         var owed = actor.pendingForCheckpoint();
-        System.out.println("  owed at checkpoint " + owed.size()
-                           + "  " + owed.stream().map(java.util.Map.Entry::getKey).toList());
+        for (ManagerCheckpoint.PendingPublication o : owed) {
+            System.out.println("  owed at checkpoint  " + o.eventId()
+                               + "  position=" + o.owesPosition() + " state=" + o.owesState());
+        }
         check("a publication was still outstanding when the checkpoint was taken",
               owed.size() == 1);
+        check("and the checkpoint records WHICH outputs it owes, not just that it owes",
+              owed.size() == 1 && owed.get(0).owesPosition() && owed.get(0).owesState());
         check("and the ledger says so rather than reporting it published",
               !m.bookedButUnpublished().isEmpty());
 
@@ -424,36 +428,81 @@ public final class PositionManagerActorEngineRun {
                 .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
         check("the quarantined action survived", restored.quarantine().held().size() == 1);
 
-        // The outstanding publication comes back, and a fresh actor can discharge it. This is
-        // what a restart owes its subscribers: the point the previous run booked and failed to
-        // send, re-offered under a publication time of now, which is the only reason it can go
-        // out at all.
-        Recovering recovering = new Recovering("PositionManager", restored);
-        int published = recovering.adoptRecoveredPublications();
-        System.out.println("  recovered publications " + published);
-        for (Position p : recovering.published) {
-            System.out.printf("    %4d units as %-7s accounting t=%d, re-offered at t=%d%n",
-                              p.signedPosition(), p.positionPoint(), p.positionTime(),
-                              p.publicationTime());
+        // The outstanding publication comes back, and a second RUNNING ENGINE discharges it over
+        // both outputs. Adopting into a capturing actor configured for positions alone was what
+        // let the recovery delivery gap go unnoticed here: it could not have shown a state
+        // obligation being dropped, because it had no state output to drop one from.
+        long recoveryStart = Scenario.outstandingFrom + BEAT_PERIOD;
+        long recoveryEnd = recoveryStart + BEAT_PERIOD * 4;
+        MultiClientEngine recoveryEngine =
+                new MultiClientEngine("RecoveryEngine", recoveryStart, recoveryEnd);
+        Topic<HeartBeat> beats = new Topic<>("beats", HeartBeat.class);
+        Topic<Position> positions = new Topic<>("finance.positions", Position.class);
+        Topic<PositionState> states = new Topic<>("finance.states", PositionState.class);
+        HeartBeatGateway beat = new HeartBeatGateway("RecoveryBeat", beats, "B", BEAT_PERIOD,
+                                                     recoveryStart + 1_000L,
+                                                     recoveryStart, recoveryEnd);
+        Recovering recovering = new Recovering("PositionManager", restored, positions, states);
+        Capturer after2 = new Capturer("RecoverySubscriber");
+
+        recoveryEngine.registerPublisher(beat, beats, List.of("B"));
+        recoveryEngine.registerActor(recovering, Map.of(beats, List.of("B")),
+                Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), true);
+        recoveryEngine.registerActor(after2,
+                Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), Map.of());
+
+        Thread t2 = new Thread(recoveryEngine, "recovery-engine");
+        t2.start();
+        try {
+            RunUtils.awaitStatus(recoveryEngine, GatewayStatus.STARTED, 5_000);
+            new Thread(beat, "RecoveryBeat").start();
+            t2.join(20_000);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
-        check("the outstanding publication was recovered and sent", published == 1);
-        check("it kept the accounting time of the booking it describes",
-              recovering.published.size() == 1
-              && recovering.published.get(0).positionTime() == Scenario.outstandingFrom);
+
+        System.out.println("  recovered publications " + recovering.adopted);
+        check("the outstanding publication was recovered and sent", recovering.adopted == 1);
+        check("over BOTH outputs, which is what it owed",
+              after2.received.size() == 1 && after2.states.size() == 1);
+        check("the position kept the accounting time of the booking it describes",
+              after2.received.size() == 1
+              && after2.received.get(0).positionTime() == Scenario.outstandingFrom);
+        check("and was offered under this run's clock, not the one that failed",
+              after2.received.size() == 1
+              && after2.received.get(0).publicationTime() >= recoveryStart);
+        check("the state carries the same two times",
+              after2.states.size() == 1
+              && after2.states.get(0).stateTime() == Scenario.outstandingFrom
+              && after2.states.get(0).publicationTime() >= recoveryStart);
         check("and nothing is owed afterwards",
               restored.bookedButUnpublished().isEmpty()
-              && restored.unannouncedUpdates().isEmpty());
+              && restored.unannouncedUpdates().isEmpty()
+              && recovering.owedCount() == 0);
     }
 
-    /** A fresh actor for the restored manager, capturing what recovery sends. */
+    /**
+     * A fresh actor over the restored books, which discharges what the previous run left owed.
+     *
+     * <p>Adopts on its first beat rather than before the engine starts, so the points go out on a
+     * running bus under a legal publication time, which is the thing recovery has to be able to
+     * do.
+     */
     private static final class Recovering extends PositionManagerActor {
-        final List<Position> published = new ArrayList<>();
+        int adopted = -1;
 
-        Recovering(String name, PositionManager m) {
-            super(name, m, new Topic<>("finance.positions", Position.class));
+        Recovering(String name, PositionManager m, Topic<Position> positions,
+                   Topic<PositionState> states) {
+            super(name, m, positions, states);
         }
 
-        @Override protected void emit(Position position) { published.add(position); }
+        @Override
+        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+            super.onEvent(topic, payload);
+            if (adopted < 0) {
+                adopted = adoptRecoveredPublications();
+            }
+        }
     }
 
     /**

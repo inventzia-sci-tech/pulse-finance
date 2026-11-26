@@ -29,6 +29,7 @@ import com.inventzia.pulse.finance.schemas.reference.Instrument;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -153,17 +154,10 @@ public class PositionManagerActor extends AbstractActor {
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
         dispatchTime = payload.getDatumTime();
-        if (isHalted()) {
-            refusedWhileHalted++;
-            // Reported once, not once per event: a halted actor on a busy feed would otherwise
-            // publish a report per message about a condition that has not changed since the
-            // first one. The count is what says how much went by.
-            if (refusedWhileHalted == 1) {
-                report(Outcomes.REFUSED_WHILE_HALTED,
-                       "this actor halted on " + failure + " and is not booking. Events are "
-                       + "being refused rather than applied to books that stopped being arrived "
-                       + "at properly; the count of refusals stands in for the rest.", payload);
-            }
+        // Reported once, not once per event: a halted actor on a busy feed would otherwise
+        // publish a report per message about a condition that has not changed since the first
+        // one. The count is what says how much went by.
+        if (refuseWhileHalted("an event from '" + topic.name() + "'")) {
             return;
         }
         try {
@@ -171,6 +165,36 @@ public class PositionManagerActor extends AbstractActor {
         } catch (RuntimeException broken) {
             fail(broken, payload);
         }
+    }
+
+    /**
+     * Refuse a booking entry point while halted, and say so once.
+     *
+     * <p>Every path that can <b>book</b> goes through this: the feed, and the explicit retries.
+     * A halt that only covered the feed was not a halt at all -- an operator releasing a held
+     * event, or a sweep of everything held, booked straight through a latch that said the books
+     * had stopped, which is worse than not halting at all because the latch is what anybody
+     * looking would trust.
+     *
+     * <p><b>Publication repair is deliberately not covered.</b> {@link #republishUnpublished()}
+     * and {@link #adoptRecoveredPublications()} move nothing in the books: they finish delivering
+     * points that were already booked, which is how a halted actor stops owing subscribers the
+     * state it reached before it stopped. Refusing those would freeze the books and leave
+     * subscribers permanently behind them, which helps nobody.
+     *
+     * @return whether the caller should refuse
+     */
+    private boolean refuseWhileHalted(String what) {
+        if (!isHalted()) {
+            return false;
+        }
+        refusedWhileHalted++;
+        if (refusedWhileHalted == 1) {
+            report(Outcomes.REFUSED_WHILE_HALTED,
+                   "this actor halted on " + failure + " and is not booking; refused " + what,
+                   null);
+        }
+        return true;
     }
 
     /**
@@ -272,6 +296,9 @@ public class PositionManagerActor extends AbstractActor {
      * the position identically.
      */
     public Optional<IngestionResult> retry(String eventId) {
+        if (refuseWhileHalted("retry of '" + eventId + "'")) {
+            return Optional.empty();
+        }
         return manager.retry(eventId).map(r -> publishIfApplied(eventId, r));
     }
 
@@ -281,6 +308,9 @@ public class PositionManagerActor extends AbstractActor {
      * @return how many became applied
      */
     public int retryAll() {
+        if (refuseWhileHalted("retry of every held event")) {
+            return 0;
+        }
         int applied = 0;
         for (EventLedger.Entry entry : manager.ledger().inState(EventState.HELD)) {
             Optional<IngestionResult> r = retry(entry.eventId());
@@ -604,13 +634,6 @@ public class PositionManagerActor extends AbstractActor {
         return unpublished.size();
     }
 
-    /** The same point, offered again now. Only the publication time moves. */
-    private static Position republished(Position p, long now) {
-        return new Position(p.accountingKey(), p.strategyId(), p.portfolioId(), p.instrumentId(),
-                            p.positionTime(), now, p.signedPosition(), p.positionVwap(),
-                            p.positionPoint());
-    }
-
     private Position positionOf(PositionUpdate u) {
         PositionTracker t = PositionTracker.restore(u.snapshot());
         return new Position(u.identity().key(), u.identity().strategyId(),
@@ -621,21 +644,21 @@ public class PositionManagerActor extends AbstractActor {
     }
 
     /**
-     * What this actor is holding, paired with the events that produced it, for a checkpoint.
+     * Which outputs each owed event is still missing, for a checkpoint.
      *
-     * <p>Handed to {@code PositionManager.checkpoint(...)} so the file is complete without the
-     * manager learning about buses.
+     * <p>Flags, not built points. The points themselves are rebuilt from the unannounced updates
+     * the manager already checkpoints, so storing them here too would be a second copy that could
+     * disagree with the first. What could not be rebuilt, and what used to be lost, is which
+     * outputs are outstanding: storing only the compact position meant recovery delivered that,
+     * marked the event published, and dropped an outstanding state in silence -- and when only
+     * the state had failed it stored nothing, so recovery published both and sent the position a
+     * second time.
      */
-    public List<java.util.Map.Entry<String, com.inventzia.pulse.data.datum.Datum>> pendingForCheckpoint() {
-        List<java.util.Map.Entry<String, com.inventzia.pulse.data.datum.Datum>> out =
-                new ArrayList<>();
+    public List<ManagerCheckpoint.PendingPublication> pendingForCheckpoint() {
+        List<ManagerCheckpoint.PendingPublication> out = new ArrayList<>();
         for (Pending p : unpublished) {
-            // The compact view only. A checkpoint carries what a restored run must re-send, and
-            // a state point is rebuilt from the manager's own recovered update rather than stored
-            // twice; what must survive is the pairing of event to owed publication.
-            if (p.owesPosition()) {
-                out.add(java.util.Map.entry(p.eventId(), positionOf(p.update())));
-            }
+            out.add(new ManagerCheckpoint.PendingPublication(
+                    p.eventId(), p.owesPosition(), p.owesState()));
         }
         return out;
     }
@@ -654,20 +677,19 @@ public class PositionManagerActor extends AbstractActor {
      * dispatching. Returns how many position points it published.
      */
     public int adoptRecoveredPublications() {
+        Map<String, ManagerCheckpoint.PendingPublication> owed =
+                manager.recoveredPendingPublications();
         int published = 0;
-        for (var entry : manager.recoveredPendingPublications()) {
-            // Restamped before it goes out. A checkpoint's pending point carries the publication
-            // time of the attempt that failed, which is in the previous run; re-sending it under
-            // that time is refused as acausal on this run's clock, which would make a recovered
-            // publication permanently unsendable -- the defect the two times exist to remove.
-            if (entry.getValue() instanceof Position p
-                    && attempt(republished(p, publicationTime(p.positionTime())))) {
-                manager.markPublished(entry.getKey());
-                published++;
-            }
-        }
+        // One loop, and the same delivery path a live retry takes. Every event a restored run
+        // still owes is an unannounced update -- the manager clears that map only when an event
+        // is marked published -- so the update is always there to rebuild from, and the recovered
+        // flags say which outputs to rebuild for. An event with no flags was never published at
+        // all: replay booked it and no publisher saw it, so every configured output is owed.
         for (PositionUpdate u : manager.unannouncedUpdates()) {
-            if (publishUpdate(u)) {
+            ManagerCheckpoint.PendingPublication p = owed.get(u.eventId());
+            boolean wantPosition = positionTopic != null && (p == null || p.owesPosition());
+            boolean wantState = stateTopic != null && (p == null || p.owesState());
+            if (publishUpdate(u, wantPosition, wantState)) {
                 published++;
             }
         }
