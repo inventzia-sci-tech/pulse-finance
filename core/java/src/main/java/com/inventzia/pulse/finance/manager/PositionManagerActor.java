@@ -12,6 +12,7 @@
 package com.inventzia.pulse.finance.manager;
 
 import com.inventzia.pulse.beacon.core.AbstractActor;
+import com.inventzia.pulse.beacon.core.ActorFailurePolicy;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
@@ -68,11 +69,19 @@ import java.util.Optional;
  *
  * <h2>What a quarantined event does here, for now</h2>
  *
- * <p>It is reported through {@link #onNotApplied}, and the run continues. Failing the run instead
- * is a real option and is deliberately not taken yet: it depends on essential-actor failure
- * propagation in pulse-beacon, where {@code AbstractEngine.dispatchToActor} currently isolates a
- * failing actor and carries on, and on D5. Until that is settled, silently continuing would be
- * the worse error, so every non-application is counted and reported, and the counts are readable.
+ * <p>It is reported through {@link #onNotApplied}, and the run continues. That is deliberate and
+ * separate from failure: a quarantined event is bad <em>input</em>, which the manager handles by
+ * holding it with a reason, so nothing the actor relies on has stopped holding. Every
+ * non-application is counted and reported, and the counts are readable.
+ *
+ * <h2>What an internal failure does to the run</h2>
+ *
+ * <p>Two policies, deliberately kept apart. This actor's {@link FailurePolicy} decides what it does
+ * with its own books. The {@link ActorFailurePolicy} it is registered under in Beacon decides what
+ * the <em>run</em> does about it. Under {@link FailurePolicy#HALT} the actor stops booking and reports
+ * the failure to the engine through {@code failTerminally}; registered
+ * {@link ActorFailurePolicy#ESSENTIAL}, which is how an accounting actor should be registered, that
+ * fails the run, so nothing downstream keeps running on books that have stopped.
  */
 public class PositionManagerActor extends AbstractActor {
 
@@ -210,9 +219,8 @@ public class PositionManagerActor extends AbstractActor {
         log.severe(name() + ": internal failure while handling " + payload.getClass().getName()
                 + ": " + broken + ". Policy " + failurePolicy + ". "
                 + (failurePolicy == FailurePolicy.HALT
-                   ? "Booking has stopped; the books stand at the last state arrived at properly. "
-                     + "This does not stop the run: Beacon has no essential-actor propagation yet, "
-                     + "so downstream actors keep running and will see no further positions."
+                   ? "Booking has stopped; the books stand at the last state arrived at properly, "
+                     + "and the engine is told. Registered ESSENTIAL, the run fails."
                    : "Continuing, because the policy says the accounting is advisory."));
         report(Outcomes.ACTOR_FAILED,
                "internal failure: " + broken + ". Policy " + failurePolicy
@@ -221,7 +229,14 @@ public class PositionManagerActor extends AbstractActor {
                payload);
         if (failurePolicy == FailurePolicy.CONTINUE) {
             failure = null;      // noted and published, but not latched: the next event is tried
+            return;              // advisory accounting: nothing for the run to act on
         }
+        // The books have stopped, so the run is told. What it does about that is the registration's
+        // ActorFailurePolicy, not this actor's decision. Under ESSENTIAL nothing further is
+        // dispatched, which includes the ACTOR_FAILED outcome just published: the run's own outcome
+        // carries the same failure, naming this actor and the cause.
+        failTerminally("halted on an internal failure while handling "
+                       + payload.getClass().getSimpleName() + "; booking has stopped", broken);
     }
 
     private <P extends Datum> void handle(Topic<P> topic, P payload) {
@@ -784,9 +799,10 @@ public class PositionManagerActor extends AbstractActor {
      * backwards transition, the journal failing to make a booking durable. Those mean the actor is
      * no longer doing what the rest of the system believes it is doing.
      *
-     * <p>Until then such a failure escaped {@code onEvent} into Beacon, which swallows it: the
-     * engine carried on dispatching to an actor whose books had stopped being trustworthy, and the
-     * only trace was a log line. That is the worst of the options, because it looks like success.
+     * <p>Before this policy existed such a failure escaped {@code onEvent} into Beacon, which
+     * isolated it: the engine carried on dispatching to an actor whose books had stopped being
+     * trustworthy, and the only trace was a log line. That is the worst of the options, because it
+     * looks like success.
      */
     public enum FailurePolicy {
         /**
@@ -804,12 +820,11 @@ public class PositionManagerActor extends AbstractActor {
          * somebody fixes, while books that keep moving after an internal failure are a problem
          * nobody sees until they are reconciled against something else.
          *
-         * <p><b>This is as far as finance can take it.</b> Halting stops this actor; it does not
-         * stop the run, because Beacon has no way yet for an essential actor to fail a run (the
-         * D5 prerequisite). The difference matters and is not papered over: downstream actors keep
-         * running and will see no further positions, which is why the halt is published rather
-         * than only logged. When essential-actor propagation exists, this is the condition to
-         * raise to it.
+         * <p>The halt is also reported to the engine with {@code failTerminally}. Registered
+         * {@link ActorFailurePolicy#ESSENTIAL}, the run then fails and nothing further is
+         * dispatched, so no downstream actor runs on positions that have stopped. Registered
+         * {@link ActorFailurePolicy#ISOLATE}, the failure is recorded on the run's outcome as
+         * non-fatal and the run continues with this actor halted, as it always did.
          */
         HALT
     }

@@ -26,10 +26,11 @@ env:
   # version, not a pin, and 'main' moves: either would make a build unreproducible and could
   # swap the discovery mechanism out from under the acceptance tests.
   #
-  # PULSE_BEACON_REF must contain the inventzia.pulse.jvm_classpath discovery mechanism.
-  # 9a89256 does: the discovery commit 1f942ae is an ancestor of it.
+  # PULSE_BEACON_REF must contain the inventzia.pulse.jvm_classpath discovery mechanism and
+  # ActorFailurePolicy, which PositionManagerActor compiles against. 867b438 introduces the
+  # latter, and the discovery commit 1f942ae is an ancestor of it.
   PULSE_DATA_REF: 5486aecb2c93dfcb630b74f9ee430b3b258ecad0
-  PULSE_BEACON_REF: 9a892563e01d5259af6d4b98211eedd235ce52ff
+  PULSE_BEACON_REF: 867b4384717c77edec681b92d0395c07e41dd3c3
 
 jobs:
   # ---------------------------------------------------------------------------

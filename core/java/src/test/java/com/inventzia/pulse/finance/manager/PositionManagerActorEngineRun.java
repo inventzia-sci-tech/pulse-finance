@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.inventzia.pulse.beacon.core.AbstractActor;
+import com.inventzia.pulse.beacon.core.ActorFailurePolicy;
 import com.inventzia.pulse.beacon.core.ComponentReporter;
 import com.inventzia.pulse.beacon.core.GatewayStatus;
 import com.inventzia.pulse.beacon.core.MultiClientEngine;
@@ -195,7 +196,8 @@ public final class PositionManagerActorEngineRun {
                        actions, List.of(ALPHA.key()),
                        quotes, List.of(INSTRUMENT)));
 
-        // High priority: the manager must book before anything downstream of it runs.
+        // High priority: the manager must book before anything downstream of it runs. Essential:
+        // if its books stop, the run fails rather than carrying on without positions.
         engine.registerActor(positionManager,
                 Map.of(instruments, List.of(INSTRUMENT),
                        fills, List.of(ALPHA.key()),
@@ -204,7 +206,7 @@ public final class PositionManagerActorEngineRun {
                 Map.of(positions, List.of(ALPHA.key()),
                        states, List.of(ALPHA.key()),
                        outcomes, List.of("PositionManager")),
-                true);
+                true, ActorFailurePolicy.ESSENTIAL);
 
         engine.registerActor(subscriber,
                 Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), Map.of());
@@ -447,7 +449,8 @@ public final class PositionManagerActorEngineRun {
 
         recoveryEngine.registerPublisher(beat, beats, List.of("B"));
         recoveryEngine.registerActor(recovering, Map.of(beats, List.of("B")),
-                Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), true);
+                Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), true,
+                ActorFailurePolicy.ESSENTIAL);
         recoveryEngine.registerActor(after2,
                 Map.of(positions, List.of(ALPHA.key()), states, List.of(ALPHA.key())), Map.of());
 

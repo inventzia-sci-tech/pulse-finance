@@ -12,6 +12,7 @@
 package com.inventzia.pulse.finance.manager;
 
 import com.inventzia.pulse.beacon.core.AbstractActor;
+import com.inventzia.pulse.beacon.core.ActorFailurePolicy;
 import com.inventzia.pulse.beacon.core.GatewayStatus;
 import com.inventzia.pulse.beacon.core.MultiClientEngine;
 import com.inventzia.pulse.beacon.core.Topic;
@@ -250,7 +251,8 @@ class PositionManagerActorEngineTest {
                                     FILLS, List.of(ALPHA.key()),
                                     ACTIONS, List.of(ALPHA.key()),
                                     QUOTES, List.of("CL")),
-                             Map.of(POSITIONS, List.of(ALPHA.key())), true);
+                             Map.of(POSITIONS, List.of(ALPHA.key())), true,
+                             ActorFailurePolicy.ESSENTIAL);
         engine.registerActor(capturer, Map.of(POSITIONS, List.of(ALPHA.key())), Map.of());
 
         Thread engineThread = new Thread(engine, "engine");
