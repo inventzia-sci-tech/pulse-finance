@@ -71,6 +71,9 @@ import java.util.Objects;
  *       immutable update so republication is the point that happened rather than a snapshot of
  *       state today. This is the complete list of what subscribers are owed: an update leaves it
  *       only when its event is marked published.</li>
+ *   <li><b>resumedFrom</b>: the run folder whose state this run started from, or absent for a run
+ *       that started empty. Lineage only: restore does not read it, it is there so a chain of run
+ *       folders can be followed back.</li>
  *   <li><b>journal id and position</b>: the replay boundary. The id is here because an offset read
  *       against a different or recycled journal would replay unrelated events with no error.</li>
  * </ul>
@@ -90,7 +93,8 @@ public record ManagerCheckpoint(
         List<String> instruments,
         Map<String, Mark> marks,
         Map<String, Long> valuationFloors,
-        List<UnannouncedUpdate> unannounced) {
+        List<UnannouncedUpdate> unannounced,
+        String resumedFrom) {
 
     /**
      * What this code writes. A file from a future version is refused rather than misread.
@@ -180,7 +184,14 @@ public record ManagerCheckpoint(
      */
     public ManagerCheckpoint withJournalPosition(long position) {
         return new ManagerCheckpoint(version, journalId, position, accounting, ledger, incidents,
-                                     instruments, marks, valuationFloors, unannounced);
+                                     instruments, marks, valuationFloors, unannounced, resumedFrom);
+    }
+
+    /** The same capture, recording the run folder it was resumed from. */
+    public ManagerCheckpoint withResumedFrom(String runFolder) {
+        return new ManagerCheckpoint(version, journalId, journalPosition, accounting, ledger,
+                                     incidents, instruments, marks, valuationFloors, unannounced,
+                                     runFolder);
     }
 
     // ------------------------------------------------------------------

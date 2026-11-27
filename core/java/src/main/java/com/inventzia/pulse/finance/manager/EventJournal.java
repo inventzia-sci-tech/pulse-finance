@@ -80,6 +80,13 @@ import java.util.UUID;
  * an event nobody was told had been accepted, so dropping it is correct. Conflating the two would
  * either discard real records or refuse to start over a write that never completed.
  *
+ * <h2>Read-only, for replaying another run's journal</h2>
+ *
+ * <p>{@link #openReadOnly} opens a journal for replay without repairing or extending it. A resumed
+ * run replays its predecessor's journal, and that journal belongs to the predecessor's run folder,
+ * which must stay exactly as that run left it. An interrupted final record is therefore skipped
+ * rather than cut away, and appending or syncing is refused.
+ *
  * <p>Not thread-safe: owned by one manager on one dispatch thread.
  */
 public final class EventJournal implements AutoCloseable {
@@ -90,7 +97,8 @@ public final class EventJournal implements AutoCloseable {
     private final String journalId;
     private final DatumCodec codec = DatumCodec.instance();
 
-    private FileChannel channel;
+    private final boolean readOnly;
+    private FileChannel channel;     // null when read-only: nothing is ever written
     private long position;           // bytes written, the offset a checkpoint references
     private long durablePosition;    // bytes known to be on disk
 
@@ -102,6 +110,7 @@ public final class EventJournal implements AutoCloseable {
      */
     public EventJournal(Path path) {
         this.path = Objects.requireNonNull(path, "path");
+        this.readOnly = false;
         try {
             boolean fresh = !Files.exists(path) || Files.size(path) == 0;
             this.channel = FileChannel.open(path, StandardOpenOption.CREATE,
@@ -122,6 +131,39 @@ public final class EventJournal implements AutoCloseable {
         }
     }
 
+    private EventJournal(Path path, boolean readOnly) {
+        this.path = Objects.requireNonNull(path, "path");
+        this.readOnly = readOnly;
+        try {
+            this.journalId = readHeaderId(path);
+            this.position = completeLength(Files.readAllBytes(path));
+            this.durablePosition = position;
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot open journal " + path, e);
+        }
+    }
+
+    /**
+     * Open an existing journal for replay only.
+     *
+     * <p>Nothing is written: an interrupted final record is ignored rather than truncated, and
+     * {@link #append} and {@link #sync} refuse. For replaying a journal that belongs to another
+     * run's folder, which must stay as that run left it.
+     */
+    public static EventJournal openReadOnly(Path path) {
+        return new EventJournal(path, true);
+    }
+
+    /** Whether this journal was opened for replay only. */
+    public boolean isReadOnly() {
+        return readOnly;
+    }
+
+    /** The file this journal is. */
+    public Path path() {
+        return path;
+    }
+
     /** This journal's generated identity, which a checkpoint records alongside its position. */
     public String journalId() {
         return journalId;
@@ -134,6 +176,7 @@ public final class EventJournal implements AutoCloseable {
      */
     public long append(Datum event) {
         Objects.requireNonNull(event, "event");
+        refuseIfReadOnly("append to");
         writeLine(codec.toTaggedJson(event));
         return position;
     }
@@ -147,6 +190,9 @@ public final class EventJournal implements AutoCloseable {
      * checkpoint, and says nothing about announcements made in between.
      */
     public void sync() {
+        if (readOnly) {
+            return;                  // nothing was written, so everything read is all there is
+        }
         try {
             channel.force(true);
             durablePosition = position;
@@ -187,7 +233,12 @@ public final class EventJournal implements AutoCloseable {
         sync();      // so a reader sees everything appended, not just what happened to be flushed
         List<String> lines;
         try {
-            lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            // Only complete records: up to the last separator. Opened for writing, the tail was
+            // already repaired, so this changes nothing; read-only, it skips an interrupted final
+            // record instead of reading it as corruption.
+            byte[] all = Files.readAllBytes(path);
+            String text = new String(all, 0, (int) completeLength(all), StandardCharsets.UTF_8);
+            lines = text.isEmpty() ? List.of() : List.of(text.split("\n", -1));
         } catch (IOException e) {
             throw new UncheckedIOException("cannot read journal " + path, e);
         }
@@ -258,6 +309,9 @@ public final class EventJournal implements AutoCloseable {
 
     @Override
     public void close() {
+        if (readOnly) {
+            return;
+        }
         try {
             sync();
             channel.close();
@@ -267,6 +321,22 @@ public final class EventJournal implements AutoCloseable {
     }
 
     // ------------------------------------------------------------------
+
+    /** The length of the file up to and including its last record separator. */
+    private static long completeLength(byte[] all) {
+        int end = all.length;
+        while (end > 0 && all[end - 1] != '\n') {
+            end--;
+        }
+        return end;
+    }
+
+    private void refuseIfReadOnly(String what) {
+        if (readOnly) {
+            throw new IllegalStateException("journal " + path + " was opened read-only, for "
+                    + "replay; cannot " + what + " it. It belongs to another run's folder.");
+        }
+    }
 
     private void writeLine(String line) {
         byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);

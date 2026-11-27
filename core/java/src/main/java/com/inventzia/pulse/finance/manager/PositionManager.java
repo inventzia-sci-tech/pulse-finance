@@ -196,6 +196,25 @@ public final class PositionManager {
         return Optional.ofNullable(journal);
     }
 
+    /**
+     * Whether each applied booking is forced to disk before its result is returned.
+     *
+     * <p>On by default, which is what makes "nothing is announced that a host failure could lose"
+     * true. Off, the journal is forced only when a checkpoint is taken, so a host failure can lose
+     * bookings already announced since the last one: the right trade for a replay, which can simply
+     * be run again, and the wrong one for a live run. Set by {@link ManagerStore} from its
+     * {@link ManagerStore.Durability}.
+     */
+    void syncEachBooking(boolean sync) {
+        this.syncEachBooking = sync;
+    }
+
+    boolean syncsEachBooking() {
+        return syncEachBooking;
+    }
+
+    private boolean syncEachBooking = true;
+
     // ------------------------------------------------------------------
     // Reference data
     // ------------------------------------------------------------------
@@ -341,7 +360,8 @@ public final class PositionManager {
         return new ManagerCheckpoint(ManagerCheckpoint.CURRENT_VERSION, journal.journalId(),
                                      boundary, accounting, ledgerRecords, incidentRecords,
                                      instrumentRecords, new LinkedHashMap<>(marks),
-                                     new LinkedHashMap<>(valuationFloor), unannouncedRecords);
+                                     new LinkedHashMap<>(valuationFloor), unannouncedRecords,
+                                     null);
     }
 
     /**
@@ -1172,7 +1192,7 @@ public final class PositionManager {
             ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
             return IngestionResult.duplicate(h.eventId());
         }
-        if (journal != null) {
+        if (journal != null && syncEachBooking) {
             // Cross the durability barrier before the result can be announced. An applied result
             // carries a PositionUpdate and whoever receives it publishes immediately, so without
             // this a host failure could lose an event subscribers had already been told about.

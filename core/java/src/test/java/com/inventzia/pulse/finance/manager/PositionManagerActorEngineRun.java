@@ -40,6 +40,7 @@ import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -48,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The end-to-end position-manager scenario as a recorded pulse-beacon run.
@@ -74,14 +76,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * that subscriber is what lets the run cross-check its own recording, by comparing the positions
  * read back out of {@code events.jsonl} against the ones a live subscriber actually received.
  *
- * <h2>Where the journal lives, and why it does not start in the run directory</h2>
+ * <h2>Where the manager's state lives: its own folder in each run</h2>
  *
- * <p>The checkpoint is written into the run directory, and the journal is copied in beside it once
- * the run is over. The journal cannot simply start there: the manager needs it attached before the
- * first event, the run directory does not exist until the engine initialises and reports its
- * operating mode, and {@code RunLayout.createRun} requires a <em>fresh</em> directory, so
- * pre-creating one to stage a journal in would make the run refuse to start. It therefore begins in
- * a staging directory and is moved in afterwards.
+ * <p>A {@link ManagerStore} writes {@code <run>/PositionManager/}: the start checkpoint, the latest
+ * one, this run's journal and a CSV of every published state. It opens them on the actor's
+ * {@code onStartUp}, after the engine has created the run folder, so nothing has to be staged
+ * elsewhere and moved in. The restart is then a <em>second recorded run</em>, resuming from the
+ * first one's folder into a folder of its own, which is the chain of runs the store is built for.
  *
  * <p>It lives in test sources, beside the test it mirrors. Surefire's default includes are
  * {@code *Test}, {@code Test*}, {@code *Tests} and {@code *TestCase}, and this pom does not
@@ -171,14 +172,14 @@ public final class PositionManagerActorEngineRun {
 
         Scenario source = new Scenario("Scenario", instruments, fills, actions, quotes);
 
-        // The journal starts in a staging directory: the run directory does not exist yet, and it
-        // must be fresh when the engine initialises. It is moved into the run afterwards.
-        Path staging = Files.createTempDirectory("position-manager-journal");
-        PositionManager manager = new PositionManager();
-        EventJournal journal = new EventJournal(staging.resolve("journal.jsonl"));
-        manager.attachJournal(journal);
+        // The run folder does not exist until the engine initialises, so the store asks for it then.
+        AtomicReference<RunRecording> recording = new AtomicReference<>();
+        ManagerStore store = ManagerStore.builder("PositionManager",
+                () -> recording.get().paths().dir()).build();
+        PositionManager manager = store.openManager();
         Narrating positionManager =
                 new Narrating("PositionManager", manager, states, outcomes);
+        positionManager.attachStore(store);
 
         Capturer subscriber = new Capturer("Subscriber");
 
@@ -214,6 +215,7 @@ public final class PositionManagerActorEngineRun {
         RunLayout.RunPaths paths;
         try (RunRecording run = RunRecording.start(APP, engine, START, END,
                 "engine:" + engine.name(), 1 << 16, root)) {
+            recording.set(run);
 
             // Every route, so the recording holds the inputs and the published positions alike.
             // The recorder is the only subscriber *sink* on each; the manager and the subscriber
@@ -260,7 +262,7 @@ public final class PositionManagerActorEngineRun {
         // ------------------------------------------------------------------
         check("the engine completed", engine.status() == GatewayStatus.COMPLETE);
         report(manager, positionManager, subscriber);
-        restart(manager, positionManager, journal, staging, paths);
+        restart(manager, store, subscriber, paths, root);
         recording(paths, subscriber);
 
         banner("result");
@@ -325,14 +327,13 @@ public final class PositionManagerActorEngineRun {
 
         banner("what is owed");
         System.out.println("  publication failures " + actor.publishFailureCount()
-                           + "     (the distribution's first attempt, then the last fill's two "
-                           + "outputs)");
+                           + "     (the distribution's first attempt, then the last fill's)");
         System.out.println("  points still owed    " + actor.owedCount());
         System.out.println("  booked, unpublished  " + m.bookedButUnpublished().size());
         System.out.println("  unannounced updates  " + m.unannouncedUpdates().size());
-        // Three refusals, two outcomes: the distribution's was repaired within its tick, and the
+        // Two refusals, two outcomes: the distribution's was repaired within its tick, and the
         // last fill's was left outstanding on purpose, for the checkpoint to carry.
-        check("every refusal was accounted for", actor.publishFailureCount() == 3);
+        check("every refusal was accounted for", actor.publishFailureCount() == 2);
         check("the distribution's publication was repaired",
               m.stateOf("ca-usd").orElseThrow() == EventState.PUBLISHED);
         check("exactly one point is still owed, which is the one left outstanding",
@@ -376,55 +377,36 @@ public final class PositionManagerActorEngineRun {
               subscriber.routedKeys.stream().allMatch(k -> k.equals(ALPHA.key())));
     }
 
-    /** Checkpoint into the run directory, bring the journal in beside it, and restore from both. */
-    private static void restart(PositionManager m, Narrating actor, EventJournal journal,
-                                Path staging, RunLayout.RunPaths paths) throws IOException {
+    /**
+     * Resume in a second recorded run from the folder the first one left, and check the chain.
+     *
+     * <p>Nothing is checkpointed or copied by hand: the first run's store wrote its final checkpoint
+     * at shutdown, and the second run's store reads it, replays nothing past it (the first run ended
+     * cleanly), and writes its own folder.
+     */
+    private static void restart(PositionManager m, ManagerStore store, Capturer subscriber,
+                                RunLayout.RunPaths paths, Path root) throws Exception {
         banner("the restart");
-        Path home = paths == null ? staging : paths.dir();
-        Path checkpoint = home.resolve("manager-checkpoint.json");
-        PositionSnapshot before = m.trackerFor(ALPHA).orElseThrow().snapshot();
-
-        // The scripted last failure is still owed, so the checkpoint has something to carry.
-        for (PositionUpdate u : m.unannouncedUpdates()) {
-            System.out.println("  owed at checkpoint  " + u.eventId() + "  at t=" + u.eventTime());
+        if (paths == null) {
+            check("a run directory was created", false);
+            return;
         }
-        check("a publication was still outstanding when the checkpoint was taken",
-              actor.owedCount() == 1);
-        check("and the checkpoint carries it as the one unannounced update",
-              m.unannouncedUpdates().size() == 1);
-        check("and the ledger says so rather than reporting it published",
-              !m.bookedButUnpublished().isEmpty());
+        Path run1 = paths.dir();
+        System.out.println("  first run's manager folder  " + run1.relativize(store.folder()));
+        listFolder(store.folder());
 
-        m.checkpoint().writeTo(checkpoint);
-        journal.close();
+        ManagerCheckpoint last = ManagerCheckpoint.readFrom(store.checkpointFile());
+        PositionSnapshot before = m.trackerFor(ALPHA).orElseThrow().snapshot();
+        check("the final checkpoint was written at shutdown, and is the books as they ended",
+              before.equals(last.accounting().get(ALPHA.key())));
+        check("it carries the one publication still owed",
+              last.unannounced().size() == 1
+              && last.unannounced().get(0).eventTime() == Scenario.outstandingFrom);
+        check("the states CSV holds every state that reached the bus",
+              store.statesWritten() == subscriber.received.size());
+        String firstRun = digest(store.folder());
 
-        Path journalFile = home.resolve("manager-journal.jsonl");
-        Files.copy(staging.resolve("journal.jsonl"), journalFile,
-                   StandardCopyOption.REPLACE_EXISTING);
-
-        PositionManager restored = PositionManager.restore(
-                ManagerCheckpoint.readFrom(checkpoint), new EventJournal(journalFile));
-        PositionSnapshot after = restored.trackerFor(ALPHA).orElseThrow().snapshot();
-
-        System.out.println("  checkpoint " + checkpoint.getFileName());
-        System.out.println("  journal    " + journalFile.getFileName()
-                           + "   (" + Files.readAllLines(journalFile).size() + " lines)");
-        System.out.println("  before     " + before);
-        System.out.println("  after      " + after);
-        System.out.println("  floor      " + restored.valuationFloorFor(INSTRUMENT).orElse(null));
-        System.out.println("  mark       "
-                           + restored.markFor(INSTRUMENT).map(mk -> mk.price().toPlainString())
-                                   .orElse("none"));
-        System.out.println("  held       " + restored.quarantine().held().size());
-        check("every accumulator survived, not just the quantity", after.equals(before));
-        check("the floor survived",
-              restored.valuationFloorFor(INSTRUMENT).orElse(-1L) == Scenario.splitAt);
-        check("the mark survived", restored.markFor(INSTRUMENT)
-                .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
-        check("the quarantined action survived", restored.quarantine().held().size() == 1);
-
-        // The outstanding publication comes back, and a second RUNNING ENGINE discharges it on the
-        // live bus, under that engine's clock.
+        // A second engine and a second recording: a new run, with a folder of its own.
         long recoveryStart = Scenario.outstandingFrom + BEAT_PERIOD;
         long recoveryEnd = recoveryStart + BEAT_PERIOD * 4;
         MultiClientEngine recoveryEngine =
@@ -434,27 +416,47 @@ public final class PositionManagerActorEngineRun {
         HeartBeatGateway beat = new HeartBeatGateway("RecoveryBeat", beats, "B", BEAT_PERIOD,
                                                      recoveryStart + 1_000L,
                                                      recoveryStart, recoveryEnd);
-        Recovering recovering = new Recovering("PositionManager", restored, states);
-        Capturer after2 = new Capturer("RecoverySubscriber");
 
+        AtomicReference<RunRecording> recording = new AtomicReference<>();
+        ManagerStore resumed = ManagerStore.builder(store.name(),
+                () -> recording.get().paths().dir()).resumeFrom(run1).build();
+        PositionManager restored = resumed.openManager();
+        PositionSnapshot after = restored.trackerFor(ALPHA).orElseThrow().snapshot();
+        System.out.println("  before     " + before);
+        System.out.println("  after      " + after);
+        check("every accumulator survived, not just the quantity", after.equals(before));
+        check("the floor survived",
+              restored.valuationFloorFor(INSTRUMENT).orElse(-1L) == Scenario.splitAt);
+        check("the mark survived", restored.markFor(INSTRUMENT)
+                .map(mk -> mk.price().compareTo(new BigDecimal("31")) == 0).orElse(false));
+        check("the quarantined action survived", restored.quarantine().held().size() == 1);
+
+        PositionManagerActor recovering =
+                new PositionManagerActor(store.name(), restored, states).attachStore(resumed);
+        Capturer after2 = new Capturer("RecoverySubscriber");
         recoveryEngine.registerPublisher(beat, beats, List.of("B"));
         recoveryEngine.registerActor(recovering, Map.of(beats, List.of("B")),
                 Map.of(states, List.of(ALPHA.key())), true, ActorFailurePolicy.ESSENTIAL);
         recoveryEngine.registerActor(after2, Map.of(states, List.of(ALPHA.key())), Map.of());
 
-        Thread t2 = new Thread(recoveryEngine, "recovery-engine");
-        t2.start();
-        try {
+        RunLayout.RunPaths paths2;
+        try (RunRecording run2 = RunRecording.start(APP, recoveryEngine, recoveryStart,
+                recoveryEnd, "engine:" + recoveryEngine.name(), 1 << 16, root)) {
+            recording.set(run2);
+            run2.recordRoute(recoveryEngine, states, List.of(ALPHA.key()));
+            run2.recordStatus(recoveryEngine, beat);
+            Thread t2 = run2.scoped(recoveryEngine, "recovery-engine");
+            t2.start();
             RunUtils.awaitStatus(recoveryEngine, GatewayStatus.STARTED, 5_000);
-            new Thread(beat, "RecoveryBeat").start();
+            paths2 = run2.paths();
+            Thread beatThread = run2.scoped(beat, "RecoveryBeat");
+            beatThread.start();
             t2.join(20_000);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
+            beatThread.join(5_000);
         }
 
-        System.out.println("  recovered publications " + recovering.adopted);
-        check("the outstanding publication was recovered and sent", recovering.adopted == 1);
-        check("and sent exactly once", after2.received.size() == 1);
+        check("the outstanding publication was recovered and sent exactly once",
+              after2.received.size() == 1);
         check("it kept the accounting time of the booking it describes",
               after2.received.size() == 1
               && after2.received.get(0).stateTime() == Scenario.outstandingFrom);
@@ -465,29 +467,48 @@ public final class PositionManagerActorEngineRun {
               restored.bookedButUnpublished().isEmpty()
               && restored.unannouncedUpdates().isEmpty()
               && recovering.owedCount() == 0);
+
+        banner("the chain of runs");
+        System.out.println("  second run " + (paths2 == null ? "(not created)" : paths2.dir()));
+        if (paths2 == null) {
+            check("a second run directory was created", false);
+            return;
+        }
+        System.out.println("  its manager folder  " + paths2.dir().relativize(resumed.folder()));
+        listFolder(resumed.folder());
+        ManagerCheckpoint start2 = ManagerCheckpoint.readFrom(resumed.startCheckpointFile());
+        check("the second run's state is in a folder of its own",
+              resumed.folder().startsWith(paths2.dir()) && !paths2.dir().equals(run1));
+        check("its start checkpoint is the first run's final state",
+              before.equals(start2.accounting().get(ALPHA.key())));
+        check("and names the run it resumed from",
+              run1.toAbsolutePath().toString().equals(start2.resumedFrom()));
+        check("the first run's folder was read and left exactly as it was",
+              firstRun.equals(digest(store.folder())));
     }
 
-    /**
-     * A fresh actor over the restored books, which discharges what the previous run left owed.
-     *
-     * <p>Adopts on its first beat rather than before the engine starts, so the points go out on a
-     * running bus under a legal publication time, which is the thing recovery has to be able to
-     * do.
-     */
-    private static final class Recovering extends PositionManagerActor {
-        int adopted = -1;
-
-        Recovering(String name, PositionManager m, Topic<PositionState> states) {
-            super(name, m, states);
+    private static void listFolder(Path folder) throws IOException {
+        try (var listing = Files.list(folder)) {
+            listing.sorted().forEach(f -> {
+                try {
+                    System.out.printf("    %-40s %6d bytes%n", f.getFileName(), Files.size(f));
+                } catch (IOException e) {
+                    System.out.println("    " + f.getFileName());
+                }
+            });
         }
+    }
 
-        @Override
-        public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
-            super.onEvent(topic, payload);
-            if (adopted < 0) {
-                adopted = adoptRecoveredPublications();
+    /** Every byte of every file under {@code dir}, as one digest. */
+    private static String digest(Path dir) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        try (var files = Files.walk(dir)) {
+            for (Path f : files.filter(Files::isRegularFile).sorted().toList()) {
+                md.update(dir.relativize(f).toString().getBytes(StandardCharsets.UTF_8));
+                md.update(Files.readAllBytes(f));
             }
         }
+        return java.util.HexFormat.of().formatHex(md.digest());
     }
 
     /**

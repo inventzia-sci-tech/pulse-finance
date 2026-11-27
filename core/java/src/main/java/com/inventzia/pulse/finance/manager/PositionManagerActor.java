@@ -153,9 +153,72 @@ public class PositionManagerActor extends AbstractActor {
         this.failurePolicy = Objects.requireNonNull(failurePolicy, "failurePolicy");
     }
 
+    // ------------------------------------------------------------------
+    // Persistence
+    // ------------------------------------------------------------------
+
+    private ManagerStore store;
+    private boolean adoptedRecovered;
+    private long bookings;
+
+    /**
+     * Persist this actor's books through {@code store} for the run: start checkpoint at start-up,
+     * periodic checkpoints if configured, the final one at shutdown, and every published state in
+     * the store's CSV. Call before the engine starts.
+     *
+     * @param store a store whose {@link ManagerStore#openManager()} produced this actor's manager
+     * @return this actor
+     */
+    public PositionManagerActor attachStore(ManagerStore store) {
+        Objects.requireNonNull(store, "store");
+        if (store.manager() != manager) {
+            throw new IllegalArgumentException("the store persists a different manager: build the "
+                    + "actor over store.openManager(), so what is checkpointed is what is booked");
+        }
+        this.store = store;
+        return this;
+    }
+
+    /** The store persisting this actor, if one is attached. */
+    public Optional<ManagerStore> store() {
+        return Optional.ofNullable(store);
+    }
+
+    @Override
+    protected void onShutDown(long timeMillis) {
+        if (store != null) {
+            store.finish();
+        }
+    }
+
+    @Override
+    protected void onAbort() {
+        if (store != null) {
+            store.abort();
+        }
+    }
+
     @Override
     public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
         dispatchTime = payload.getDatumTime();
+        // A resumed run owes what its predecessor booked and never delivered. Discharged on the
+        // first dispatch rather than at start-up, so the points go out on a running bus under this
+        // run's clock, ahead of anything this run books.
+        if (store != null && !adoptedRecovered) {
+            adoptedRecovered = true;
+            adoptRecoveredPublications();
+        }
+        long bookedBefore = bookings;
+        try {
+            handleEvent(topic, payload);
+        } finally {
+            if (store != null && bookings > bookedBefore) {
+                store.booked((int) (bookings - bookedBefore));
+            }
+        }
+    }
+
+    private <P extends Datum> void handleEvent(Topic<P> topic, P payload) {
         // Reported once, not once per event: a halted actor on a busy feed would otherwise
         // publish a report per message about a condition that has not changed since the first
         // one. The count is what says how much went by.
@@ -338,6 +401,7 @@ public class PositionManagerActor extends AbstractActor {
             // Reported before the state goes out, so the stream reads in the order the facts
             // happened: this event was being held, and here is the point it produced.
             PositionUpdate u = released.update();
+            bookings++;
             report(Outcomes.RELEASED,
                    "a held event was retried and booked; the state point it produced follows",
                    manager.ledger().payloadOf(u.eventId()).orElse(null));
@@ -357,6 +421,9 @@ public class PositionManagerActor extends AbstractActor {
     @Override
     protected void onStartUp(long timeMillis) {
         dispatchTime = Math.max(dispatchTime, timeMillis);
+        if (store != null) {
+            store.start();
+        }
     }
 
     /**
@@ -413,6 +480,7 @@ public class PositionManagerActor extends AbstractActor {
 
     private IngestionResult publishIfApplied(String eventId, IngestionResult r) {
         if (r.update() != null) {
+            bookings++;
             // Published is a state, not a tally: an event left BOOKED is one some subscriber never
             // heard about, and that has to be answerable afterwards. publishUpdate marks it.
             publishUpdate(r.update());
@@ -477,13 +545,16 @@ public class PositionManagerActor extends AbstractActor {
     private boolean attemptState(PositionState state) {
         try {
             emitState(state);
-            return true;
         } catch (RuntimeException failed) {
             publishFailures++;
             log.warn(name() + ": the state output refused " + state.accountingKey()
                     + " at " + state.stateTime() + ": " + failed);
             return false;
         }
+        if (store != null) {
+            store.published(state);      // the analysis trail holds what reached the bus
+        }
+        return true;
     }
 
     /**

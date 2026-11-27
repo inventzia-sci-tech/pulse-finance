@@ -192,7 +192,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), null);
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
@@ -227,7 +227,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), null);
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot()).isEqualTo(expected);
@@ -376,7 +376,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of());
+                java.util.Map.of(), List.of(), null);
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
@@ -951,7 +951,7 @@ class RecoveryEquivalenceTest {
         Path file = dir.resolve("future.json");
         new ManagerCheckpoint(99, c.journalId(), c.journalPosition(), c.accounting(), c.ledger(),
                               c.incidents(), c.instruments(), c.marks(), c.valuationFloors(),
-                              c.unannounced())
+                              c.unannounced(), c.resumedFrom())
                 .writeTo(file);
 
         assertThatThrownBy(() -> ManagerCheckpoint.readFrom(file))
