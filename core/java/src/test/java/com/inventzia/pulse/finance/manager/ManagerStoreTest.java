@@ -16,6 +16,7 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.schemas.PositionState;
+import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 import org.junit.jupiter.api.Test;
@@ -50,6 +51,7 @@ class ManagerStoreTest {
     private static final Topic<PositionState> STATES = new Topic<>("states", PositionState.class);
     private static final Topic<Instrument> INSTRUMENTS = new Topic<>("instruments", Instrument.class);
     private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
+    private static final Topic<Quote> QUOTES = new Topic<>("quotes", Quote.class);
 
     // ------------------------------------------------------------------
     // The layout
@@ -171,6 +173,53 @@ class ManagerStoreTest {
                 .as("and the journal tail brings back the third").isEqualByComparingTo("18");
         assertThat(second.manager.trackerFor(ALPHA).orElseThrow().snapshot())
                 .isEqualTo(first.manager.trackerFor(ALPHA).orElseThrow().snapshot());
+    }
+
+    @Test
+    void everyInstrumentsMarkIsRecoveredWhetherCheckpointedOrOnlyJournalled(@TempDir Path root) {
+        // Four instruments, and a crash placed so the latest checkpoint holds one mark of the
+        // three that exist: the rest, and a newer mark superseding the checkpointed one, are in
+        // the journal tail only. A fourth instrument is held but never quoted, so it must come
+        // back unvalued rather than at zero. Recovery is the books AND the valuation as the
+        // manager knew them, per instrument, not a common mark time across instruments.
+        List<String> ids = List.of("CL", "NG", "GC", "HO");
+        Path run1 = root.resolve("run-1");
+        Run first = new Run(ManagerStore.builder(NAME, () -> run1).checkpointEvery(3).build());
+        first.start(1_000L);
+        for (String id : ids) first.offer(INSTRUMENTS, instrument(id, 1_000L));
+        first.offer(FILLS, fill(on("HO"), "h1", 1, 1_050L));            // booking 1
+        first.offer(FILLS, fill(on("CL"), "c1", 10, 1_100L));           // booking 2
+        first.offer(QUOTES, quote("CL", 1_150L, "60", "62"));           // CL marked 61
+        first.offer(FILLS, fill(on("NG"), "n1", 5, 1_200L));            // booking 3: checkpoint
+        first.offer(QUOTES, quote("NG", 1_250L, "3", "4"));             // journal tail from here
+        first.offer(QUOTES, quote("CL", 1_300L, "70", "72"));           // supersedes CL's 61
+        first.offer(FILLS, fill(on("GC"), "g1", 2, 1_350L));            // booking 4
+        first.offer(QUOTES, quote("GC", 1_400L, "1999", "2001"));
+        // Crash: no shutdown.
+
+        ManagerCheckpoint latest = ManagerCheckpoint.readFrom(first.store.checkpointFile());
+        assertThat(latest.marks()).as("the checkpoint knew one mark").containsOnlyKeys("CL");
+        assertThat(latest.marks().get("CL").markTime()).isEqualTo(1_150L);
+
+        Run second = new Run(ManagerStore.builder(NAME, () -> root.resolve("run-2"))
+                .resumeFrom(run1).build());
+
+        for (String id : ids) {
+            assertThat(second.manager.markFor(id)).as("the mark of " + id)
+                    .isEqualTo(first.manager.markFor(id));
+            AccountingIdentity holding = on(id);
+            assertThat(second.manager.trackerFor(holding).orElseThrow().snapshot())
+                    .as("the books of " + id).isEqualTo(first.manager.trackerFor(holding)
+                            .orElseThrow().snapshot());
+            assertThat(second.manager.positionStateFor(holding, "ID_MARK", 2_000L, 2_000L))
+                    .as("and the valuation of " + id + ", unrealized PnL included")
+                    .isEqualTo(first.manager.positionStateFor(holding, "ID_MARK", 2_000L, 2_000L));
+        }
+        assertThat(second.manager.markFor("CL").orElseThrow().markTime())
+                .as("the newer, journalled mark, not the checkpointed one").isEqualTo(1_300L);
+        assertThat(second.manager.positionStateFor(on("HO"), "ID_MARK", 2_000L, 2_000L)
+                        .orElseThrow().valuationStatus())
+                .as("never quoted: unvalued, not valued at zero").isEqualTo("NO_QUOTE");
     }
 
     @Test
@@ -379,8 +428,27 @@ class ManagerStoreTest {
     }
 
     private static Instrument instrument(long at) {
-        return new Instrument("CL", at, "FUT", "USD", BigDecimal.ONE, 0,
+        return instrument("CL", at);
+    }
+
+    private static Instrument instrument(String id, long at) {
+        return new Instrument(id, at, "FUT", "USD", BigDecimal.ONE, 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI");
+    }
+
+    private static AccountingIdentity on(String instrumentId) {
+        return new AccountingIdentity("alpha", "book1", instrumentId);
+    }
+
+    private static Execution fill(AccountingIdentity id, String eventId, long qty, long at) {
+        return new Execution(id.key(), at, eventId, id.instrumentId(), "alpha", "book1", "ibkr",
+                             "BUY", qty, new BigDecimal("50"), "USD", "venue-" + eventId,
+                             null, null, null, null, null, null, null, null, null);
+    }
+
+    private static Quote quote(String id, long at, String bid, String ask) {
+        return new Quote(id, at, "feed", "USD", new BigDecimal(bid), new BigDecimal(ask),
+                         null, null, null);
     }
 
     private static Execution fill(String eventId, long qty, long at) {

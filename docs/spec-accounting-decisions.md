@@ -536,9 +536,24 @@ bookings announced since the last one: right for a replay, which can be run agai
 run. An actor cannot see the engine's operating mode, and silently relaxing durability on a guess is
 the wrong default to get wrong.
 
-**Not decided here**: the checkpoint still grows over a chain, because it carries every applied id
-(D4d), and a live run of several days has one long journal, which can be segmented later without
-changing this layout.
+**Marks are part of the recoverable state, per instrument.** A checkpoint carries the latest accepted
+mark of every instrument, each with its own time, and accepted quotes are journalled, so a restore
+reproduces each instrument's valuation as the manager knew it, whether the mark was checkpointed or
+only journalled. A checkpoint does not wait for, or require, a common mark time across instruments:
+the books do not depend on marks at all, and a recovery reproduces what was known. A valuation of
+every position at one common time is a reporting need (the original's end-of-day files), not a
+recovery one. Pinned by `everyInstrumentsMarkIsRecoveredWhetherCheckpointedOrOnlyJournalled`.
+
+**Not decided here**:
+
+- **Quote durability.** `PER_EVENT` forces the journal per booking, not per quote, so a host failure
+  can lose the last accepted quotes and restore a mark older than a revaluation already published
+  from it. The books are unaffected and the next quote corrects the mark. Forcing per quote would put
+  an fsync on every quote of a live feed.
+- **Staleness after a restart.** A restored mark still reports `AVAILABLE` with its old `markTime`;
+  marking it stale needs a clock the manager deliberately lacks.
+- The checkpoint still grows over a chain, because it carries every applied id (D4d), and a live run
+  of several days has one long journal, which can be segmented later without changing this layout.
 
 ### The four protocol items, and where each stands
 

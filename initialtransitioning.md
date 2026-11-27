@@ -744,7 +744,8 @@ Refreshed 2026-11-27; the status table above is the detail, this is the short li
    Bounding it needs a scoped business-event sequence or a redelivery contract.
 4. **D2's open half**: supported input scales and magnitudes, and settlement semantics.
 5. **Deferred, named**: `EventVoid` application (replay with exclusion), receivables and payables,
-   quote staleness and a quote's own pricing basis, a generic CSV sink in pulse-beacon to replace the
+   quote staleness (including restored marks after a restart) and a quote's own pricing basis,
+   quote durability under `PER_EVENT` (forced per booking, not per quote: see D4e), a generic CSV sink in pulse-beacon to replace the
    finance-local `StateCsv`, journal segmentation for multi-day live runs, and Python actors under
    `ESSENTIAL` (the Python streamer still catches handler errors itself).
 6. **Later integration**: the portfolio layer, the order-lifecycle family, and a first real adapter.
