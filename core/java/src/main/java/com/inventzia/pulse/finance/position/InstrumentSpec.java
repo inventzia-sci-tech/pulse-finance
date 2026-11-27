@@ -49,7 +49,7 @@ public record InstrumentSpec(String instrumentId,
     /**
      * The largest {@code quantityScale} the wire format can carry: <b>0</b>, whole units only.
      *
-     * <p>{@code Position.signedPosition} is declared {@code int64}, so a fractional position cannot
+     * <p>{@code PositionState.signedPosition} is declared {@code int64}, so a fractional position cannot
      * be published. The kernel must not be able to reach a state its own wire format cannot
      * express, which is why a larger scale is refused here rather than accepted and discovered at
      * publication time.
@@ -88,7 +88,7 @@ public record InstrumentSpec(String instrumentId,
         if (quantityScale > WIRE_MAX_QUANTITY_SCALE) {
             throw new IllegalArgumentException(
                     "quantityScale " + quantityScale + " exceeds what the wire format can carry ("
-                    + WIRE_MAX_QUANTITY_SCALE + "). Position.signedPosition is int64, so a "
+                    + WIRE_MAX_QUANTITY_SCALE + "). PositionState.signedPosition is int64, so a "
                     + "fractional position could not be published: the kernel would reach a state "
                     + "its own schema cannot express. Widen the schema and bump its version before "
                     + "raising InstrumentSpec.WIRE_MAX_QUANTITY_SCALE.");

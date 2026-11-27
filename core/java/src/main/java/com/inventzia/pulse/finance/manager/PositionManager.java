@@ -148,16 +148,6 @@ public final class PositionManager {
     private EventJournal journal;
 
     /**
-     * Position points a previous run booked but never announced, read back from a checkpoint.
-     *
-     * <p>Carried so a restored publisher can adopt them. The checkpoint always stored them and
-     * nothing ever read them back, so retaining an unpublished update worked within one process
-     * and did not survive a restart, which is the half of the guarantee that matters.
-     */
-    private final Map<String, ManagerCheckpoint.PendingPublication> recoveredPending =
-            new java.util.LinkedHashMap<>();
-
-    /**
      * Updates booked but not yet announced, each holding the state captured when it was applied.
      *
      * <p>Kept so that a deferred publication reports what happened rather than what the tracker
@@ -301,14 +291,14 @@ public final class PositionManager {
      * appended in between. A checkpoint naming a position beyond the durable one could, after a
      * crash, restore a state that refers forward to events the journal no longer contains.
      *
-     * @param pendingPublications position points booked but not announced, which the publisher
-     *                            holds rather than the manager. Passed in so the checkpoint is
-     *                            complete without the manager learning about buses
+     * <p>What a publisher still owes needs no list of its own: every booking not yet published is
+     * an unannounced update, which this captures, and with one published view per booking
+     * "built and failed to send" and "never offered" are the same obligation.
+     *
      * @throws IllegalStateException if no journal is attached, since a checkpoint whose boundary
      *         names no journal cannot be replayed from
      */
-    public ManagerCheckpoint checkpoint(
-            List<ManagerCheckpoint.PendingPublication> pendingPublications) {
+    public ManagerCheckpoint checkpoint() {
         if (journal == null) {
             throw new IllegalStateException(
                     "cannot checkpoint without a journal: the boundary would name no journal to "
@@ -341,9 +331,6 @@ public final class PositionManager {
             instrumentRecords.add(ManagerCheckpoint.encode(i));
         }
 
-        List<ManagerCheckpoint.PendingPublication> pendingRecords =
-                new java.util.ArrayList<>(pendingPublications);
-
         List<ManagerCheckpoint.UnannouncedUpdate> unannouncedRecords = new java.util.ArrayList<>();
         for (PositionUpdate u : unannounced.values()) {
             unannouncedRecords.add(new ManagerCheckpoint.UnannouncedUpdate(
@@ -354,13 +341,7 @@ public final class PositionManager {
         return new ManagerCheckpoint(ManagerCheckpoint.CURRENT_VERSION, journal.journalId(),
                                      boundary, accounting, ledgerRecords, incidentRecords,
                                      instrumentRecords, new LinkedHashMap<>(marks),
-                                     new LinkedHashMap<>(valuationFloor), unannouncedRecords,
-                                     pendingRecords);
-    }
-
-    /** The commonest case: a manager whose publisher has nothing outstanding. */
-    public ManagerCheckpoint checkpoint() {
-        return checkpoint(List.of());
+                                     new LinkedHashMap<>(valuationFloor), unannouncedRecords);
     }
 
     /**
@@ -423,9 +404,6 @@ public final class PositionManager {
             m.unannounced.put(u.eventId(), new PositionUpdate(
                     u.eventId(), AccountingIdentity.parse(u.accountingKey()), u.eventTime(),
                     u.positionPoint(), u.snapshot(), u.mark()));
-        }
-        for (ManagerCheckpoint.PendingPublication pp : checkpoint.pending()) {
-            m.recoveredPending.put(pp.eventId(), pp);
         }
 
         // Replay strictly after the boundary, through the ordinary entry points.
@@ -975,24 +953,14 @@ public final class PositionManager {
     }
 
     /**
-     * The exact position points a previous run retained but never published.
-     *
-     * <p>The original immutable updates, as they were when they happened. A restored publisher
-     * adopts these rather than recomputing from today's state, because republishing current
-     * figures under an old event time would announce a position point that never occurred.
-     */
-    public Map<String, ManagerCheckpoint.PendingPublication> recoveredPendingPublications() {
-        return Map.copyOf(recoveredPending);
-    }
-
-    /**
      * What a subscriber is owed, derived from the ledger, for events this run booked but never
      * announced.
      *
-     * <p>Distinct from {@link #recoveredPendingPublications}. Those are updates a previous run had
-     * built and failed to send. These are bookings that replay performed, which no publisher ever
-     * saw: without them a restored run would be silently ahead of its subscribers, since the
-     * events are already applied and a redelivery is a duplicate that republishes nothing.
+     * <p>Every booking not yet published, whatever the reason: a publication that failed, or a
+     * booking replay performed which no publisher ever saw. Without them a restored run would be
+     * silently ahead of its subscribers, since the events are already applied and a redelivery is
+     * a duplicate that republishes nothing. An update leaves only when its event is marked
+     * published, so this is the complete list of what is owed.
      */
     public List<PositionUpdate> unannouncedUpdates() {
         return List.copyOf(unannounced.values());

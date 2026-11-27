@@ -29,7 +29,7 @@ description: >
   in the position package is the kernel's record: exactly the four values the arithmetic needs
   (instrumentId, multiplier, currency, quantityScale), pure, with no dependency on pulse-data at
   all. This datum PROJECTS ONTO that record, the same relationship PositionSnapshot has to
-  Position, and the projection is where an InstrumentSpec comes from at runtime.
+  PositionState, and the projection is where an InstrumentSpec comes from at runtime.
 
   The projection deliberately re-validates nothing. InstrumentSpec's own constructor requires a
   strictly positive multiplier, a three-letter ISO 4217 currency, and a quantity scale within
@@ -126,7 +126,7 @@ properties:
 
       New, with no counterpart in the original, which had no notion of fractional quantities at
       all. D1 capped it at InstrumentSpec.WIRE_MAX_QUANTITY_SCALE, currently 0, because
-      Position.signedPosition is an int64 and a fractional position could not be published: the
+      PositionState.signedPosition is an int64 and a fractional position could not be published: the
       kernel would reach a state its own schema cannot express. Carried as data rather than assumed
       so that widening it later is a reference-data change plus a wire version bump, rather than a
       change to every schema that mentions a quantity.

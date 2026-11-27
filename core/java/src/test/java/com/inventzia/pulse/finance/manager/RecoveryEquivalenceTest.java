@@ -192,7 +192,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of(), List.of());
+                java.util.Map.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot())
@@ -227,7 +227,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of(), List.of());
+                java.util.Map.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.trackerFor(CL_ALPHA).orElseThrow().snapshot()).isEqualTo(expected);
@@ -263,66 +263,103 @@ class RecoveryEquivalenceTest {
     }
 
     @Test
-    void pendingPublicationsSurviveARestart(@TempDir Path dir) {
-        // The checkpoint always stored them and restore never read them back, so retaining an
-        // unpublished update worked within one process and not across a restart.
+    void aBookingOwedAtTheCheckpointIsStillOwedAfterARestart(@TempDir Path dir) {
+        // Nothing published it, so it is an unannounced update, and that alone is the obligation:
+        // with one published view, "built and failed to send" and "never offered" are the same.
         Path jp = dir.resolve("pend.jsonl");
         PositionManager m = new PositionManager();
         m.attachJournal(new EventJournal(jp));
         m.accept(cl(1_000L));
         m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
 
-        // The obligation, not the built point: which outputs this event still owes. The point
-        // itself is rebuilt from the unannounced update the checkpoint already carries, so
-        // storing it here too would be a second copy that could disagree with the first.
         Path file = dir.resolve("manager.json");
-        m.checkpoint(List.of(new ManagerCheckpoint.PendingPublication("ev-1", true, true)))
-                .writeTo(file);
+        m.checkpoint().writeTo(file);
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-1");
+        assertThat(restored.stateOf("ev-1")).contains(EventState.BOOKED);
+    }
+
+    @Test
+    void aVersionThreeEntryThatOwedTheStateIsStillOwed(@TempDir Path dir) throws Exception {
+        PositionManager restored = restoreLegacy(dir, 3,
+                "{ \"eventId\" : \"ev-1\", \"owesPosition\" : true, \"owesState\" : true }");
+
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-1");
+        assertThat(restored.stateOf("ev-1")).contains(EventState.BOOKED);
+    }
+
+    @Test
+    void aVersionThreeEntryThatOwedOnlyThePositionIsCompleted(@TempDir Path dir)
+            throws Exception {
+        // Its state was delivered and the position view no longer exists, so the event is fully
+        // delivered. Left owed, a restore would send the state a second time.
+        PositionManager restored = restoreLegacy(dir, 3,
+                "{ \"eventId\" : \"ev-1\", \"owesPosition\" : true, \"owesState\" : false }");
+
+        assertThat(restored.unannouncedUpdates()).as("not sent again").isEmpty();
+        assertThat(restored.stateOf("ev-1")).contains(EventState.PUBLISHED);
+    }
+
+    @Test
+    void aVersionTwoEntryIsCompletedBecauseItsStateWasNeverResent(@TempDir Path dir)
+            throws Exception {
+        // Version 2 stored a serialised compact position per owed event and could not record a
+        // state obligation, so version 3 already read it as "the position was owed" and resent no
+        // state. With no position view left, that is a delivered event.
+        PositionManager restored = restoreLegacy(dir, 2,
+                "{ \"eventId\" : \"ev-1\", \"position\" : \"{}\" }");
+
+        assertThat(restored.unannouncedUpdates()).isEmpty();
+        assertThat(restored.stateOf("ev-1")).contains(EventState.PUBLISHED);
+    }
+
+    @Test
+    void aMigrationTouchesOnlyTheEventsItNames(@TempDir Path dir) throws Exception {
+        // ev-1 is completed by the legacy entry; ev-2, owed and not named, must stay owed.
+        Path jp = dir.resolve("two.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        m.accept(fill(CL_ALPHA, "ev-2", "BUY", 5, "50", 1_200L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        writeLegacy(file, 3,
+                "{ \"eventId\" : \"ev-1\", \"owesPosition\" : true, \"owesState\" : false }");
 
         PositionManager restored = PositionManager.restore(
                 ManagerCheckpoint.readFrom(file), new EventJournal(jp));
 
-        assertThat(restored.recoveredPendingPublications()).containsOnlyKeys("ev-1");
-        ManagerCheckpoint.PendingPublication owed =
-                restored.recoveredPendingPublications().get("ev-1");
-        assertThat(owed.owesPosition()).isTrue();
-        assertThat(owed.owesState()).as("and the state obligation survives, which it did not")
-                .isTrue();
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-2");
+        assertThat(restored.stateOf("ev-1")).contains(EventState.PUBLISHED);
+        assertThat(restored.stateOf("ev-2")).contains(EventState.BOOKED);
     }
 
-    @Test
-    void aVersionTwoCheckpointReadsItsPendingAsAPositionObligation(@TempDir Path dir)
+    /** One owed booking, checkpointed, then rewritten as an older version with one pending entry. */
+    private static PositionManager restoreLegacy(Path dir, int version, String pendingEntry)
             throws Exception {
-        // Version 2 stored a serialised compact position per owed event and nothing else, which
-        // is precisely the bug it had: it could say "the position output is owed" and could not
-        // say "the state output is owed". So a v2 entry means the position was outstanding and
-        // says nothing about the state, and that is how it is read. A migration rather than a
-        // break, because the missing field has exactly one possible value.
-        Path jp = dir.resolve("v2.jsonl");
+        Path jp = dir.resolve("legacy.jsonl");
         PositionManager m = new PositionManager();
         m.attachJournal(new EventJournal(jp));
         m.accept(cl(1_000L));
         m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
         Path file = dir.resolve("manager.json");
-        m.checkpoint(List.of(new ManagerCheckpoint.PendingPublication("ev-1", true, true)))
-                .writeTo(file);
+        m.checkpoint().writeTo(file);
+        writeLegacy(file, version, pendingEntry);
+        return PositionManager.restore(ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+    }
 
-        // Rewritten as version 2 would have had it: a serialised position, no flags.
-        String v2 = java.nio.file.Files.readString(file)
-                .replace("\"version\" : 3", "\"version\" : 2")
-                .replaceAll("(?s)\\{\\s*\"eventId\" : \"ev-1\",\\s*\"owesPosition\" : true,"
-                            + "\\s*\"owesState\" : true\\s*\\}",
-                            "{ \"eventId\" : \"ev-1\", \"position\" : \"{}\" }");
-        java.nio.file.Files.writeString(file, v2);
-
-        PositionManager restored = PositionManager.restore(
-                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
-
-        ManagerCheckpoint.PendingPublication owed =
-                restored.recoveredPendingPublications().get("ev-1");
-        assertThat(owed).as("the v2 entry is read, not refused").isNotNull();
-        assertThat(owed.owesPosition()).isTrue();
-        assertThat(owed.owesState()).as("v2 could not record a state obligation").isFalse();
+    private static void writeLegacy(Path file, int version, String pendingEntry) throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var root = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(file.toFile());
+        root.put("version", version);
+        root.putArray("pending").add(mapper.readTree(pendingEntry));
+        Files.writeString(file, mapper.writeValueAsString(root));
     }
 
     @Test
@@ -339,7 +376,7 @@ class RecoveryEquivalenceTest {
         ManagerCheckpoint atZero = new ManagerCheckpoint(
                 ManagerCheckpoint.CURRENT_VERSION, reader.journalId(), 0L,
                 java.util.Map.of(), List.of(), List.of(), List.of(), java.util.Map.of(),
-                java.util.Map.of(), List.of(), List.of());
+                java.util.Map.of(), List.of());
         PositionManager restored = PositionManager.restore(atZero, new EventJournal(jp));
 
         assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
@@ -914,7 +951,7 @@ class RecoveryEquivalenceTest {
         Path file = dir.resolve("future.json");
         new ManagerCheckpoint(99, c.journalId(), c.journalPosition(), c.accounting(), c.ledger(),
                               c.incidents(), c.instruments(), c.marks(), c.valuationFloors(),
-                              c.unannounced(), c.pending())
+                              c.unannounced())
                 .writeTo(file);
 
         assertThatThrownBy(() -> ManagerCheckpoint.readFrom(file))

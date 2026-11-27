@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Inventzia-Commercial
 # Copyright (c) 2013-2026 Magrino Bini, Paola Apruzzese, Inventzia Science and Technology Ltd.
-"""Publish Position datums from Python through the Java engine to a Python actor.
+"""Publish PositionState datums from Python through the Java engine to a Python actor.
 
 Run by ``test_installation.py`` inside the clean installed environment, in its own process.
 Kept as a file rather than an embedded string so it stays readable and lintable.
@@ -17,9 +17,9 @@ from inventzia.pulse.beacon.core.actor import BeaconActor
 from inventzia.pulse.beacon.core.crosslanguage import jpype_host
 from inventzia.pulse.beacon.core.crosslanguage.cross_language_streamer import CrossLanguageStreamer
 from inventzia.pulse.beacon.core.gateway import BeaconGateway
-from inventzia.pulse.finance.schemas.position import Position
+from inventzia.pulse.finance.schemas.position_state import PositionState
 
-#: Position's routing key is the accounting identity, not the instrument: Beacon routes
+#: PositionState's routing key is the accounting identity, not the instrument: Beacon routes
 #: one-to-one per (topic, key), so keying on the instrument alone would admit a single publisher
 #: per instrument and two strategies holding CL would contend for one slot.
 STRATEGY = "alpha"
@@ -37,15 +37,20 @@ ROWS = [
 
 
 class PositionFeed(BeaconGateway):
-    """Source gateway emitting a fixed stream of Position datums."""
+    """Source gateway emitting a fixed stream of PositionState datums."""
 
     def produce(self):
+        zero = Decimal("0")
         for when, size, vwap in ROWS:
-            yield "finance.positions", Position(
-                accountingKey=KEY, strategyId=STRATEGY, portfolioId=PORTFOLIO,
-                instrumentId=INSTRUMENT, positionTime=when, publicationTime=when,
-                signedPosition=size,
-                positionVwap=vwap, positionPoint="ID_TRD")
+            notional = vwap * size
+            yield "finance.positions", PositionState(
+                accountingKey=KEY, stateTime=when, publicationTime=when,
+                strategyId=STRATEGY, portfolioId=PORTFOLIO, instrumentId=INSTRUMENT,
+                currency="USD", positionPoint="ID_TRD", signedPosition=size,
+                signedNotional=notional, positionVwap=vwap, cash=-notional,
+                cumulativeRealizedPnl=zero, cumulativeFees=zero, cumulativeIncome=zero,
+                cumulativeWithholding=zero, cumulativeExternalCashFlow=zero,
+                valuationStatus="NO_QUOTE")
 
 
 class Recorder(BeaconActor):
@@ -66,7 +71,7 @@ def main() -> None:
     Topic = JClass("com.inventzia.pulse.beacon.core.Topic")
     XActor = JClass("com.inventzia.pulse.beacon.core.crosslanguage.CrossLanguageActor")
     XGateway = JClass("com.inventzia.pulse.beacon.core.crosslanguage.CrossLanguageGateway")
-    PositionJ = JClass("com.inventzia.pulse.finance.schemas.Position")
+    PositionJ = JClass("com.inventzia.pulse.finance.schemas.PositionState")
     JList = JClass("java.util.List")
     JMap = JClass("java.util.Map")
     JThread = JClass("java.lang.Thread")

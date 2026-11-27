@@ -146,7 +146,7 @@ class InstrumentCatalogTest {
         assertThatThrownBy(() -> catalog.accept(
                 new Instrument("CL", 1L, "FUT", "USD", BigDecimal.ONE, 2,
                                null, null, null, null, null, null)))
-                .as("a fractional quantity scale exceeds what Position.signedPosition can carry")
+                .as("a fractional quantity scale exceeds what PositionState.signedPosition can carry")
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("int64");
 

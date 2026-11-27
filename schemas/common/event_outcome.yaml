@@ -51,8 +51,8 @@ properties:
       The component rather than a single constant, so that two managers in one engine can report
       on one topic. Beacon routes one-to-one per (topic, key) and refuses a conflicting
       registration, so a constant key would not merely crowd them together, it would stop the
-      second one being registered at all. The same lesson as Position, which keyed on instrumentId
-      until two strategies holding one instrument proved it could not.
+      second one being registered at all. The same lesson as the published position, which keyed on
+      instrumentId until two strategies holding one instrument proved it could not.
     x-datum-key: true
 
   outcomeTime:
@@ -150,7 +150,7 @@ properties:
     type: string
     description: >
       The accounting identity the event belonged to, where it is known: the canonical
-      (strategyId, portfolioId, instrumentId) encoding, as on Execution and Position.
+      (strategyId, portfolioId, instrumentId) encoding, as on Execution and PositionState.
 
       Carried as an ordinary field rather than as the routing key, because this stream is keyed by
       component. A reader who wants one identity's outcomes filters on it; one who wants a

@@ -41,7 +41,7 @@ and makes a position's mark incomparable with the market data it came from.
 rather than a code change.
 
 That creates a trap, and `InstrumentSpec` closes it: a spec could otherwise declare a scale that
-`Position.signedPosition` (`int64`) cannot publish, letting the kernel reach a state its own schema
+`PositionState.signedPosition` (`int64`) cannot publish, letting the kernel reach a state its own schema
 cannot express, with the failure surfacing at publication rather than construction. So
 `WIRE_MAX_QUANTITY_SCALE` is **0** and a larger scale is refused at construction, naming the
 reason. Raising it is one coordinated change in one direction: widen the schema's `signedPosition`

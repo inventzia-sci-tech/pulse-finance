@@ -14,7 +14,6 @@ package com.inventzia.pulse.finance.manager;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
-import com.inventzia.pulse.finance.schemas.Position;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
@@ -36,14 +35,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The contract between booking a point and publishing it.
  *
  * <p>Three things it has to get right, each of which was wrong in a way that read as success:
- * which time a point is routed on, which outputs a delivery is measured against, and what the
- * valuation says on a point that invalidated its own mark.
+ * which time a point is routed on, when an event counts as delivered, and what the valuation says
+ * on a point that invalidated its own mark.
  */
 class PublicationContractTest {
 
     private static final AccountingIdentity CL_ALPHA =
             new AccountingIdentity("alpha", "book1", "CL");
-    private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
     private static final Topic<PositionState> STATES = new Topic<>("states", PositionState.class);
     private static final Topic<EventOutcome> OUTCOMES =
             new Topic<>("outcomes", EventOutcome.class);
@@ -59,14 +57,10 @@ class PublicationContractTest {
 
     @Test
     void aPointPublishedAsItIsBookedCarriesTheSameTimeTwice() {
-        Both a = new Both();
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
 
-        assertThat(a.positions).singleElement().satisfies(p -> {
-            assertThat(p.positionTime()).isEqualTo(1_100L);
-            assertThat(p.publicationTime()).isEqualTo(1_100L);
-        });
         assertThat(a.states).singleElement().satisfies(s -> {
             assertThat(s.stateTime()).isEqualTo(1_100L);
             assertThat(s.publicationTime()).isEqualTo(1_100L);
@@ -75,48 +69,45 @@ class PublicationContractTest {
 
     @Test
     void aDelayedPointKeepsItsAccountingTimeAndTakesANewPublicationTime() {
-        Both a = new Both();
+        Publishing a = new Publishing();
         a.onEvent(FILLS, fill("f1", 10, 1_100L));         // held: no instrument yet
         a.onEvent(INSTRUMENTS, instrument(9_000L));       // released here
 
-        assertThat(a.positions).singleElement().satisfies(p -> {
-            assertThat(p.positionTime()).as("when the fill happened").isEqualTo(1_100L);
-            assertThat(p.publicationTime()).as("when it was told").isEqualTo(9_000L);
-        });
         assertThat(a.states).singleElement().satisfies(s -> {
-            assertThat(s.stateTime()).isEqualTo(1_100L);
-            assertThat(s.publicationTime()).isEqualTo(9_000L);
+            assertThat(s.stateTime()).as("when the fill happened").isEqualTo(1_100L);
+            assertThat(s.publicationTime()).as("when it was told").isEqualTo(9_000L);
         });
     }
 
     @Test
     void aRepublishedPointTakesAFreshPublicationTimeAndKeepsItsAccountingTime() {
         // A retry is visibly a retry, not a second position at a second moment.
-        Both a = new Both();
+        Publishing a = new Publishing();
         a.failing = true;
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
-        assertThat(a.positions).isEmpty();
+        assertThat(a.states).isEmpty();
 
         a.failing = false;
         a.onEvent(QUOTES, quote(5_000L, "60", "62"));     // moves the clock on
         assertThat(a.republishUnpublished()).isOne();
 
-        Position p = a.positions.get(a.positions.size() - 1);
-        assertThat(p.positionTime()).isEqualTo(1_100L);
+        PositionState p = a.states.get(a.states.size() - 1);
+        assertThat(p.positionPoint()).as("the booking's point, not the mark's").isEqualTo("ID_TRD");
+        assertThat(p.stateTime()).isEqualTo(1_100L);
         assertThat(p.publicationTime()).isEqualTo(5_000L);
     }
 
     @Test
     void aFutureDatedBookingNeverPublishesBeforeItsOwnAccountingTime() {
         // Nothing forbids an event timed ahead of the dispatch clock, and publishing it at "now"
-        // would put publicationTime before positionTime and break the schema's own promise.
-        Both a = new Both();
+        // would put publicationTime before stateTime and break the schema's own promise.
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 9_999L));
 
-        Position p = a.positions.get(0);
-        assertThat(p.publicationTime()).isGreaterThanOrEqualTo(p.positionTime());
+        PositionState p = a.states.get(0);
+        assertThat(p.publicationTime()).isGreaterThanOrEqualTo(p.stateTime());
     }
 
     @Test
@@ -127,26 +118,26 @@ class PublicationContractTest {
         // exist to remove, reappearing at the one moment recovery depends on.
         PositionManager m = new PositionManager();
         m.attachJournal(new EventJournal(dir.resolve("j.jsonl")));
-        Both a = new Both(PositionManagerActor.FailurePolicy.HALT, m);
+        Publishing a = new Publishing(PositionManagerActor.FailurePolicy.HALT, m);
         a.failing = true;
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
         assertThat(a.owedCount()).isOne();
 
         Path file = dir.resolve("manager.json");
-        m.checkpoint(a.pendingForCheckpoint()).writeTo(file);
+        m.checkpoint().writeTo(file);
         m.journal().orElseThrow().close();
 
         // A fresh run over the same books, starting well after the point was booked.
         PositionManager restored = PositionManager.restore(
                 ManagerCheckpoint.readFrom(file), new EventJournal(dir.resolve("j.jsonl")));
-        Both next = new Both(PositionManagerActor.FailurePolicy.HALT, restored);
+        Publishing next = new Publishing(PositionManagerActor.FailurePolicy.HALT, restored);
         next.onStartUp(9_000L);
 
         assertThat(next.adoptRecoveredPublications()).isOne();
 
-        assertThat(next.positions).singleElement().satisfies(p -> {
-            assertThat(p.positionTime()).as("still the fill's own time").isEqualTo(1_100L);
+        assertThat(next.states).singleElement().satisfies(p -> {
+            assertThat(p.stateTime()).as("still the fill's own time").isEqualTo(1_100L);
             assertThat(p.publicationTime()).as("offered under the new run's clock")
                     .isEqualTo(9_000L);
         });
@@ -154,24 +145,23 @@ class PublicationContractTest {
     }
 
     // ------------------------------------------------------------------
-    // Delivery is measured against the configured outputs
+    // An event is published when its state reached the bus, and not before
     // ------------------------------------------------------------------
 
     @Test
-    void anActorPublishingOnlyStatesStillMarksItsEventsPublished() {
-        // It never did: delivery was keyed to the compact view, so every event such an actor
-        // handled sat in bookedButUnpublished() as a gap that did not exist.
-        StatesOnly a = new StatesOnly();
+    void aDeliveredStateMarksItsEventPublished() {
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
 
         assertThat(a.states).hasSize(1);
         assertThat(a.manager().stateOf("f1")).contains(EventState.PUBLISHED);
         assertThat(a.manager().bookedButUnpublished()).isEmpty();
+        assertThat(a.manager().unannouncedUpdates()).isEmpty();
     }
 
     @Test
-    void anActorWithNoOutputsOwesNobodyAnything() {
+    void anActorWithNoOutputOwesNobodyAnything() {
         // An empty duty, discharged. Left BOOKED instead, a book-only actor would accumulate an
         // un-clearable backlog in the ledger and an unbounded unannounced map in the manager.
         PositionManagerActor a = new PositionManagerActor("books", new PositionManager());
@@ -184,52 +174,51 @@ class PublicationContractTest {
     }
 
     @Test
-    void anEventIsNotPublishedWhileAConfiguredOutputIsStillMissingIt() {
-        // The reverse error: the compact view went out, the state did not, and the books said
-        // the event was published while a configured subscriber was missing points.
-        Both a = new Both();
-        a.failStates = true;
+    void aFailedPublicationIsRetainedAndTheEventStaysBooked() {
+        // A booking's point is retained, not dropped: its cash and realized PnL totals as they
+        // stood at that event are restated by nothing later, unlike a mark-driven point.
+        Publishing a = new Publishing();
+        a.failing = true;
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
 
-        assertThat(a.positions).hasSize(1);
         assertThat(a.states).isEmpty();
         assertThat(a.manager().stateOf("f1")).contains(EventState.BOOKED);
         assertThat(a.manager().bookedButUnpublished())
                 .extracting(EventLedger.Entry::eventId).containsExactly("f1");
         assertThat(a.owedCount()).isOne();
+        assertThat(a.unpublished()).singleElement()
+                .satisfies(st -> assertThat(st.stateTime()).isEqualTo(1_100L));
     }
 
     @Test
-    void onlyTheOutputStillMissingItIsRetried() {
-        // Re-sending the half that already arrived would publish it twice.
-        Both a = new Both();
-        a.failStates = true;
+    void aRetainedPointIsPublishedExactlyOnceOnRepair() {
+        Publishing a = new Publishing();
+        a.failing = true;
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
-        assertThat(a.positions).hasSize(1);
 
-        a.failStates = false;
+        a.failing = false;
         assertThat(a.republishUnpublished()).isOne();
+        assertThat(a.republishUnpublished()).as("nothing left to repair").isZero();
 
-        assertThat(a.positions).as("not sent a second time").hasSize(1);
         assertThat(a.states).hasSize(1);
         assertThat(a.manager().stateOf("f1")).contains(EventState.PUBLISHED);
+        assertThat(a.owedCount()).isZero();
     }
 
     @Test
-    void aFailedStateIsRetainedRatherThanDropped() {
-        // It used to be dropped, on the reasoning that the next mark supersedes it -- true of a
-        // mark-driven point, false of a booking's, whose cash and realized PnL totals as they
-        // stood at that event are restated by nothing later.
-        Both a = new Both();
-        a.failStates = true;
+    void aFailedRevaluationIsNotRetained() {
+        // The next mark supersedes it, so holding it would only replay a stale valuation.
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
+        a.failing = true;
+        a.onEvent(QUOTES, quote(1_200L, "60", "62"));
 
-        assertThat(a.unpublishedStates()).singleElement()
-                .satisfies(s -> assertThat(s.stateTime()).isEqualTo(1_100L));
-        assertThat(a.unpublished()).as("the compact view did arrive, so it is not owed").isEmpty();
+        assertThat(a.markAcceptedCount()).isOne();
+        assertThat(a.owedCount()).isZero();
+        assertThat(a.manager().bookedButUnpublished()).isEmpty();
     }
 
     // ------------------------------------------------------------------
@@ -242,7 +231,7 @@ class PublicationContractTest {
         // was the pre-split one: the published state valued the post-split quantity at the
         // pre-split price and announced invented profit as AVAILABLE -- in the one place anybody
         // would read it. Only the state stream carries valuation, so only it showed this.
-        Both a = new Both();
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
         a.onEvent(QUOTES, quote(1_200L, "60", "62"));
@@ -261,7 +250,7 @@ class PublicationContractTest {
 
     @Test
     void aPostSplitQuoteValuesItAgain() {
-        Both a = new Both();
+        Publishing a = new Publishing();
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
         a.onEvent(ACTIONS, split("ca-1", 1_300L));
@@ -387,7 +376,7 @@ class PublicationContractTest {
 
         assertThat(a.republishUnpublished()).as("the gap is closed even though booking stopped")
                 .isOne();
-        assertThat(a.positions).hasSize(1);
+        assertThat(a.states).hasSize(1);
         assertThat(a.manager().bookedButUnpublished()).isEmpty();
     }
 
@@ -408,53 +397,36 @@ class PublicationContractTest {
     // Fixtures
     // ------------------------------------------------------------------
 
-    /** Publishes both outputs, and can be made to refuse either. */
-    private static class Both extends PositionManagerActor {
-        final List<Position> positions = new ArrayList<>();
+    /** Publishes states, and can be made to refuse them. */
+    private static class Publishing extends PositionManagerActor {
         final List<PositionState> states = new ArrayList<>();
         final List<EventOutcome> outcomes = new ArrayList<>();
         boolean failing;
-        boolean failStates;
 
-        Both() { this(FailurePolicy.HALT, new PositionManager()); }
+        Publishing() { this(FailurePolicy.HALT, new PositionManager()); }
 
-        Both(FailurePolicy policy, PositionManager manager) {
-            super("manager", manager, POSITIONS, STATES, OUTCOMES, policy);
-        }
-
-        @Override protected void emit(Position p) {
-            if (failing) throw new IllegalStateException("position output unavailable");
-            positions.add(p);
+        Publishing(FailurePolicy policy, PositionManager manager) {
+            super("manager", manager, STATES, OUTCOMES, policy);
         }
 
         @Override protected void emitState(PositionState s) {
-            if (failing || failStates) throw new IllegalStateException("state output unavailable");
+            if (failing) throw new IllegalStateException("state output unavailable");
             states.add(s);
         }
 
         @Override protected void emitOutcome(EventOutcome o) { outcomes.add(o); }
-
-    }
-
-    /** Publishes states only. */
-    private static final class StatesOnly extends PositionManagerActor {
-        final List<PositionState> states = new ArrayList<>();
-
-        StatesOnly() { super("manager", new PositionManager(), null, STATES); }
-
-        @Override protected void emitState(PositionState s) { states.add(s); }
     }
 
     /**
      * Fails where an internal failure actually arises: in the actor's own extension code.
      *
-     * <p>Not from {@code emit}, which was the first thing tried and is wrong -- a publication
+     * <p>Not from {@code emitState}, which was the first thing tried and is wrong -- a publication
      * that throws is caught, counted and retained, which is the designed behaviour and not a
      * failure of the actor at all. {@code onNotApplied} is a documented seam that runs inside the
      * handling, and a deployment that throws from it is exactly the case that used to escape into
      * Beacon and be swallowed.
      */
-    private static final class Breaking extends Both {
+    private static final class Breaking extends Publishing {
         private boolean breaking;
 
         Breaking(FailurePolicy policy) { super(policy, new PositionManager()); }

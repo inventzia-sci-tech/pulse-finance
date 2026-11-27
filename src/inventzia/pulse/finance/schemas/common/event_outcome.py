@@ -31,7 +31,7 @@ class EventOutcome(BaseModel):
 
     component: str
     """The routing key: the name of the actor reporting the outcome.
-The component rather than a single constant, so that two managers in one engine can report on one topic. Beacon routes one-to-one per (topic, key) and refuses a conflicting registration, so a constant key would not merely crowd them together, it would stop the second one being registered at all. The same lesson as Position, which keyed on instrumentId until two strategies holding one instrument proved it could not"""
+The component rather than a single constant, so that two managers in one engine can report on one topic. Beacon routes one-to-one per (topic, key) and refuses a conflicting registration, so a constant key would not merely crowd them together, it would stop the second one being registered at all. The same lesson as the published position, which keyed on instrumentId until two strategies holding one instrument proved it could not"""
     outcome_time: int = Field(alias="outcomeTime")
     """When the manager reached this outcome, in epoch milliseconds: the dispatch time of whatever it was handling, not the time of the event being reported on.
 The two differ exactly when it matters. A fill held on Monday and released on Tuesday, because its instrument description arrived then, produces a RELEASED outcome at Tuesday's time about an event timed Monday; stamping it Monday would place a fact before the moment it became true. The event's own time is carried separately in eventTime, so both are available and neither has to be inferred from the other"""
@@ -59,7 +59,7 @@ There is deliberately no receiptId beside this. For a held event the quarantine'
     source_id: Optional[str] = Field(None, alias="sourceId")
     """The source that sent the event being reported on, where it has one. A refusal is often a property of the feed rather than of the event, so the count by source is the first thing worth knowing"""
     accounting_key: Optional[str] = Field(None, alias="accountingKey")
-    """The accounting identity the event belonged to, where it is known: the canonical (strategyId, portfolioId, instrumentId) encoding, as on Execution and Position.
+    """The accounting identity the event belonged to, where it is known: the canonical (strategyId, portfolioId, instrumentId) encoding, as on Execution and PositionState.
 Carried as an ordinary field rather than as the routing key, because this stream is keyed by component. A reader who wants one identity's outcomes filters on it; one who wants a manager's outcomes subscribes"""
     strategy_id: Optional[str] = Field(None, alias="strategyId")
     """The strategy of the event being reported on, where it is known"""

@@ -12,8 +12,11 @@
 package com.inventzia.pulse.finance.manager;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.datum.DatumCodec;
 import com.inventzia.pulse.finance.position.PositionSnapshot;
@@ -64,9 +67,10 @@ import java.util.Objects;
  *   <li><b>marks</b>: so a restored manager does not report every position as unvalued until the
  *       next quote. Note the discipline this needs from a reader: a restored mark is as old as its
  *       {@code markTime} says, and must not be republished as though it were live.</li>
- *   <li><b>pending publications</b>: position points booked but never announced, retained as the
- *       original immutable updates so republication is the point that happened rather than a
- *       snapshot of state today.</li>
+ *   <li><b>unannounced updates</b>: every booking not yet published, retained as the original
+ *       immutable update so republication is the point that happened rather than a snapshot of
+ *       state today. This is the complete list of what subscribers are owed: an update leaves it
+ *       only when its event is marked published.</li>
  *   <li><b>journal id and position</b>: the replay boundary. The id is here because an offset read
  *       against a different or recycled journal would replay unrelated events with no error.</li>
  * </ul>
@@ -86,11 +90,16 @@ public record ManagerCheckpoint(
         List<String> instruments,
         Map<String, Mark> marks,
         Map<String, Long> valuationFloors,
-        List<UnannouncedUpdate> unannounced,
-        List<PendingPublication> pending) {
+        List<UnannouncedUpdate> unannounced) {
 
-    /** What this code writes. A file from a future version is refused rather than misread. */
-    public static final int CURRENT_VERSION = 3;
+    /**
+     * What this code writes. A file from a future version is refused rather than misread.
+     *
+     * <p>Version 4 dropped the separate list of pending publications, because with one published
+     * view per booking everything owed is an unannounced update. See {@link #readFrom} for how an
+     * older file's list is carried over.
+     */
+    public static final int CURRENT_VERSION = 4;
 
     /**
      * The oldest version this code can read.
@@ -140,30 +149,14 @@ public record ManagerCheckpoint(
     public record IncidentRecord(String receiptId, String claimedEventId, String typeId,
                                  String sourceId, long eventTime, String reason, String payload) {}
 
-    /** A position point booked but never announced, as tagged JSON. */
-    /**
-     * One event whose publication a previous run did not complete, and which outputs it still
-     * owes.
-     *
-     * <p>The flags, not the built point. The point itself is rebuilt from the unannounced update
-     * this checkpoint already carries, so storing it here as well would be a second copy that
-     * could disagree with the first. What cannot be rebuilt, and what was missing, is <b>which
-     * outputs are still owed</b>: a run that stored only the compact position lost the fact that
-     * a state was outstanding, so recovery delivered the position, marked the event published and
-     * dropped the state obligation in silence -- and, when only the state had failed, stored
-     * nothing at all, so recovery published both and sent the position a second time.
-     */
-    public record PendingPublication(String eventId, boolean owesPosition, boolean owesState) {}
-
     /**
      * A booking whose position point no subscriber has seen, with the state captured when it was
      * applied.
      *
-     * <p>Distinct from {@link PendingPublication}, which is an update a publisher had already
-     * built and failed to send. This is one that was never offered to a publisher at all, which is
-     * what a replay produces. The snapshot is here because an intermediate state cannot be
-     * reconstructed from a later one: without it a deferred announcement reports whatever the
-     * tracker has since become.
+     * <p>Whether its publication failed or it was never offered, as after a replay, the obligation
+     * is the same. The snapshot is here because an intermediate state cannot be reconstructed from
+     * a later one: without it a deferred announcement reports whatever the tracker has since
+     * become.
      */
     public record UnannouncedUpdate(String eventId, String accountingKey, long eventTime,
                                     String positionPoint, PositionSnapshot snapshot, Mark mark) {}
@@ -177,7 +170,6 @@ public record ManagerCheckpoint(
         marks = marks == null ? Map.of() : Map.copyOf(marks);
         valuationFloors = valuationFloors == null ? Map.of() : Map.copyOf(valuationFloors);
         unannounced = unannounced == null ? List.of() : List.copyOf(unannounced);
-        pending = pending == null ? List.of() : List.copyOf(pending);
     }
 
     /**
@@ -188,7 +180,7 @@ public record ManagerCheckpoint(
      */
     public ManagerCheckpoint withJournalPosition(long position) {
         return new ManagerCheckpoint(version, journalId, position, accounting, ledger, incidents,
-                                     instruments, marks, valuationFloors, unannounced, pending);
+                                     instruments, marks, valuationFloors, unannounced);
     }
 
     // ------------------------------------------------------------------
@@ -196,13 +188,22 @@ public record ManagerCheckpoint(
     // ------------------------------------------------------------------
 
     private static ObjectMapper mapper() {
-        return new ObjectMapper()
+        ObjectMapper mapper = new ObjectMapper();
+        // Read through a tree so an older layout can be migrated first, and a tree must not cost
+        // exactness: by default it parses a JSON number as a double, which loses precision in
+        // general and the scale always (cash -396025.50 came back as -396025.5). Exact decimals,
+        // kept as written, make the tree path as lossless as binding the file directly.
+        mapper.setNodeFactory(com.fasterxml.jackson.databind.node.JsonNodeFactory
+                .withExactBigDecimals(true));
+        return mapper
+                .enable(com.fasterxml.jackson.databind.DeserializationFeature
+                        .USE_BIG_DECIMAL_FOR_FLOATS)
                 .enable(SerializationFeature.INDENT_OUTPUT)   // readable: a person triages this
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
-                // A version-2 pending record carries a serialised position this version has no
-                // field for. Refusing the file over it would turn a readable older checkpoint
-                // into an unreadable one; the version check above is what guards the cases that
-                // genuinely cannot be read.
+                // Older files carry fields this version has none for, such as the pending list
+                // readFrom migrates. Refusing the file over them would turn a readable older
+                // checkpoint into an unreadable one; the version check is what guards the cases
+                // that genuinely cannot be read.
                 .disable(com.fasterxml.jackson.databind.DeserializationFeature
                         .FAIL_ON_UNKNOWN_PROPERTIES);
     }
@@ -233,50 +234,81 @@ public record ManagerCheckpoint(
         }
     }
 
-    /** Read from {@code path}. */
+    /** Read from {@code path}, migrating an older version's layout first. */
     public static ManagerCheckpoint readFrom(Path path) {
         Objects.requireNonNull(path, "path");
         try {
-            ManagerCheckpoint c = mapper().readValue(
-                    Files.readString(path, StandardCharsets.UTF_8), ManagerCheckpoint.class);
-            c = migratePending(c);
-            if (c.version() < OLDEST_READABLE_VERSION || c.version() > CURRENT_VERSION) {
+            ObjectMapper mapper = mapper();
+            JsonNode root = mapper.readTree(Files.readString(path, StandardCharsets.UTF_8));
+            int version = root.path("version").asInt(-1);
+            if (version < OLDEST_READABLE_VERSION || version > CURRENT_VERSION) {
                 throw new IllegalStateException(
-                        "checkpoint " + path + " is version " + c.version() + ", and this code "
+                        "checkpoint " + path + " is version " + version + ", and this code "
                         + "reads " + OLDEST_READABLE_VERSION + " to " + CURRENT_VERSION
                         + ". Refused rather than misread: a field this version does not know "
                         + "about is state that would be silently dropped.");
             }
-            return c;
+            if (version < 4 && root instanceof ObjectNode object) {
+                migratePending(object, version);
+            }
+            return mapper.treeToValue(root, ManagerCheckpoint.class);
         } catch (IOException e) {
             throw new UncheckedIOException("cannot read checkpoint " + path, e);
         }
     }
 
     /**
-     * Read a version-2 file's pending publications as the obligation they actually recorded.
+     * Carry an older file's pending publications into version 4, which has no list for them.
      *
-     * <p>Version 2 stored a serialised compact position per owed event and nothing else, which is
-     * precisely the bug: it could express "the position output is owed" and could not express
-     * "the state output is owed". So a v2 entry means the position was outstanding and says
-     * nothing about the state, and that is exactly how it is read. Nothing is invented and
-     * nothing is lost, because there was nothing else in the file to lose.
+     * <p>Up to version 3 there were two published views, the compact {@code Position} and the
+     * {@code PositionState}, and the list said which of them each event still owed. Only the state
+     * exists now, and an unannounced update means "owed to it". So each entry resolves to one of
+     * two things, and neither is a guess:
      *
-     * <p>A migration rather than a break, unlike the version-one corporate-action payload, and
-     * for the opposite reason: there a net had to be split into two terms that could not be
-     * recovered from it, while here the missing field has one possible value.
+     * <ul>
+     *   <li><b>The state was owed.</b> Nothing to do: the event's unannounced update is already in
+     *       the file, and that is the obligation.</li>
+     *   <li><b>Only the position was owed</b>, so the state was delivered. Under version 4 that
+     *       event is fully delivered, and leaving its update in place would make a restore send the
+     *       state a second time. It is completed here: its ledger record becomes
+     *       {@code PUBLISHED} and its update is removed.</li>
+     * </ul>
+     *
+     * <p>A version-1 or version-2 entry recorded only that the position was owed, which is how
+     * version 3 already read it, so it resolves as the second case: the state was not resent before
+     * this version either.
      */
-    private static ManagerCheckpoint migratePending(ManagerCheckpoint c) {
-        if (c.version() >= 3 || c.pending().isEmpty()) {
-            return c;
+    private static void migratePending(ObjectNode root, int version) {
+        JsonNode pending = root.remove("pending");
+        if (pending == null || !pending.isArray()) {
+            return;
         }
-        List<PendingPublication> migrated = new ArrayList<>();
-        for (PendingPublication p : c.pending()) {
-            migrated.add(new PendingPublication(p.eventId(), true, false));
+        java.util.Set<String> delivered = new java.util.HashSet<>();
+        for (JsonNode entry : pending) {
+            boolean stateOwed = version >= 3 && entry.path("owesState").asBoolean(false);
+            if (!stateOwed) {
+                delivered.add(entry.path("eventId").asText());
+            }
         }
-        return new ManagerCheckpoint(c.version(), c.journalId(), c.journalPosition(),
-                                     c.accounting(), c.ledger(), c.incidents(), c.instruments(),
-                                     c.marks(), c.valuationFloors(), c.unannounced(), migrated);
+        if (delivered.isEmpty()) {
+            return;
+        }
+        if (root.get("ledger") instanceof ArrayNode ledger) {
+            for (JsonNode record : ledger) {
+                if (record instanceof ObjectNode r
+                        && delivered.contains(r.path("eventId").asText())
+                        && "BOOKED".equals(r.path("state").asText())) {
+                    r.put("state", "PUBLISHED");
+                }
+            }
+        }
+        if (root.get("unannounced") instanceof ArrayNode unannounced) {
+            for (java.util.Iterator<JsonNode> it = unannounced.elements(); it.hasNext(); ) {
+                if (delivered.contains(it.next().path("eventId").asText())) {
+                    it.remove();
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------

@@ -206,7 +206,7 @@ class PositionTrackerFixtureTest {
     void aPositionThatWouldOverflowInt64IsRefused() {
         // Validating only the incoming quantity is not enough: Long.MAX_VALUE units plus one more
         // passes every per-trade check and still leaves 9223372036854775808, which
-        // Position.signedPosition (int64) cannot carry.
+        // PositionState.signedPosition (int64) cannot carry.
         PositionTracker t = PositionTracker.startingFlat(CASH);
         t.applyTrade(Side.BUY, new BigDecimal(Long.MAX_VALUE), BigDecimal.ONE, "ev4");
         assertThat(t.signedPosition()).isEqualByComparingTo(new BigDecimal(Long.MAX_VALUE));
@@ -402,7 +402,7 @@ class PositionTrackerFixtureTest {
     @Test
     void refusesAFractionalQuantityBecauseTheDatumCannotCarryOne() {
         // The kernel must not be able to reach a state its own wire format cannot express:
-        // Position.signedPosition is int64.
+        // PositionState.signedPosition is int64.
         PositionTracker t = PositionTracker.startingFlat(CASH);
         // The rule now comes from the instrument's quantityScale rather than being hardcoded,
         // so the message names the instrument and the scale it permits.

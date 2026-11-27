@@ -38,9 +38,9 @@ class FinanceDatumTypeProviderTest {
     void theRegistryDiscoversFinanceTypesFromTheClasspathAlone() {
         DatumTypeRegistry registry = DatumTypeRegistry.defaultRegistry();
 
-        assertThat(registry.classFor(Position.TYPE_ID))
-                .as("Position must be resolvable by its TYPE_ID with no manual registration")
-                .isEqualTo(Position.class);
+        assertThat(registry.classFor(PositionState.TYPE_ID))
+                .as("PositionState must be resolvable by its TYPE_ID with no manual registration")
+                .isEqualTo(PositionState.class);
 
         assertThat(registry.providers())
                 .extracting(DatumTypeRegistry.ProviderInfo::providerId)
@@ -52,12 +52,10 @@ class FinanceDatumTypeProviderTest {
     void aFinanceDatumReportsItsOwnTypeIdThroughTheRegistry() {
         // The reverse lookup: this is what stops a producer emitting an envelope whose typeId
         // no runtime can decode.
-        Position p = new Position("alpha|book1|CL", "alpha", "book1", "CL",
-                1_283_630_000_000L, 1_283_630_000_000L, 100L,
-                new BigDecimal("68.47"), "ID_TRD");
+        PositionState p = state(1_283_630_000_000L, 1_283_630_000_000L);
 
         assertThat(DatumTypeRegistry.defaultRegistry().typeIdOf(p))
-                .isEqualTo("com.inventzia.pulse.finance.schemas.Position");
+                .isEqualTo("com.inventzia.pulse.finance.schemas.PositionState");
     }
 
     @Test
@@ -89,19 +87,27 @@ class FinanceDatumTypeProviderTest {
         // actor work showed that Beacon's one-to-one (topic, key) routing then admits a single
         // publisher per instrument, so two strategies holding CL would contend for one slot and
         // publish indistinguishable payloads.
-        assertThat(Position.DATUM_KEY_FIELD).isEqualTo("accountingKey");
+        assertThat(PositionState.DATUM_KEY_FIELD).isEqualTo("accountingKey");
         // The routing time is the PUBLICATION time, not the accounting time. The bus refuses an
         // event stamped before the current simulation time, so routing on the accounting time of
         // a transition that happened earlier made a delayed point unsendable.
-        assertThat(Position.DATUM_TIME_FIELD).isEqualTo("publicationTime");
+        assertThat(PositionState.DATUM_TIME_FIELD).isEqualTo("publicationTime");
 
-        Position p = new Position("alpha|book1|CL", "alpha", "book1", "CL",
-                42L, 99L, -5L, new BigDecimal("68.47"), "EOD");
+        PositionState p = state(42L, 99L);
         assertThat(p.getDatumKey()).isEqualTo("alpha|book1|CL");
         assertThat(p.getDatumTime()).as("routes on when it was published").isEqualTo(99L);
-        assertThat(p.positionTime()).as("and still says when the position held").isEqualTo(42L);
+        assertThat(p.stateTime()).as("and still says when the position held").isEqualTo(42L);
         assertThat(p.positionVwap())
                 .as("decimal, not double: the whole point of the port")
                 .isEqualByComparingTo(new BigDecimal("68.47"));
+    }
+
+    /** A booked, unvalued state of 100 units, at the two times given. */
+    private static PositionState state(long stateTime, long publicationTime) {
+        BigDecimal zero = BigDecimal.ZERO;
+        return new PositionState("alpha|book1|CL", stateTime, publicationTime, "alpha", "book1",
+                "CL", "USD", "ID_TRD", 100L, new BigDecimal("6847"), new BigDecimal("68.47"),
+                new BigDecimal("-6847"), zero, zero, zero, zero, zero, "NO_QUOTE",
+                null, null, null, null, null, null, null);
     }
 }

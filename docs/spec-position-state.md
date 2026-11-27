@@ -171,7 +171,7 @@ Under F1-view, F2-B, F3-drop, F4-nullable. **Not yet written.**
 | `portfolioId` | `string` | ✔ | unchanged |
 | `instrumentId` | `string` | ✔ | unchanged (no longer duplicating the key) |
 | `currency` | `string` | ✔ | `Currency` → ISO 4217 code (`Currency` is not `StorageMapping`-representable) |
-| `positionPoint` | `string` | ✔ | `posStatePoint`; string code pending enum support, as in `Position` |
+| `positionPoint` | `string` | ✔ | `posStatePoint`; string code pending enum support |
 | `signedPosition` | `int64` | ✔ | `sgndPos` |
 | `positionVwap` | `decimal` | ✔ | **converted, not renamed**: `posVwap / sgndPos` at scale 12, or `0` when flat. The legacy field is a notional; this one is a per-unit price. |
 | `signedNotional` | `decimal` | ✔ | `posVwap` **unchanged**: carried as well as the divided VWAP, so a consumer that needs exact accounting has it without re-multiplying a rounded price |
@@ -186,7 +186,8 @@ Under F1-view, F2-B, F3-drop, F4-nullable. **Not yet written.**
 | `cumulativeNetPnl` | `decimal` | ✔ | **new, derived**: `cumulativeGrossPnl − cumulativeFees`. The figure D3's identity actually governs, which the original never computed. |
 
 Dropped: `moneySignificantDigit` (F3), `date`/`timeUtc` (derived from `stateTime`, as in the original),
-`publishedTime`/`receivedTime` (per the `Position` decision: run recording owns provenance).
+`publishedTime`/`receivedTime` (run recording owns provenance; `publicationTime` is here as the
+routing time, not as provenance).
 
 **Every field is exactly `StorageMapping`-representable**: strings, int64 and decimals only, no
 arrays, so the type is SQL-persistable. To be re-verified mechanically before the YAML is committed,
@@ -215,7 +216,7 @@ happen regardless, because the legacy names misdescribe the legacy values.
 | **F1–F4 confirmed** | each changes the field set |
 | **D2** | fixes the decimal scales and whether `positionVwap` can be published at all without a rounding policy |
 | **D4** | decides what the `PositionCheckpoint` **file** carries, and whether an untracked position needs a field here |
-| enum support in pulse-data | not blocking: `positionPoint` ships as a string code, as `Position` already does |
+| enum support in pulse-data | not blocking: `positionPoint` ships as a string code |
 
 Once F1–F4 and D2/D4 are settled, the YAML, the generated bindings, the conversion contract on the
 schema, and a `PositionState` fixture set are a short piece of work; the kernel already computes

@@ -123,7 +123,7 @@ class ExecutionTest {
         assertThat(new FinanceDatumTypeProvider().manifest())
                 .isPresent()
                 .get(org.assertj.core.api.InstanceOfAssertFactories.STRING)
-                .contains("com.inventzia.pulse.finance.schemas.Position:1:")
+                .contains("com.inventzia.pulse.finance.schemas.PositionState:1:")
                 .contains("com.inventzia.pulse.finance.schemas.orderflow.Execution:1:");
     }
 }

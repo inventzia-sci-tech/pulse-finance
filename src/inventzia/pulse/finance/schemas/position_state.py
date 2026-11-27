@@ -31,7 +31,7 @@ class PositionState(BaseModel):
     DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     accounting_key: str = Field(alias="accountingKey")
-    """The routing key: the canonical encoding of the accounting identity triple (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost, EventVoid and Position carry. See AccountingIdentity.
+    """The routing key: the canonical encoding of the accounting identity triple (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost, EventVoid and CorpAction carry. See AccountingIdentity.
 Beacon routes one-to-one per (topic, key), so keying on the instrument alone would allow a single publisher per instrument and two strategies holding CL would contend for one slot with indistinguishable payloads. The original kept them apart by encoding the strategy in the topic name (POS-STATE-PUB_<strategyId>), which is the implicit dependence on naming that D4a removed"""
     state_time: int = Field(alias="stateTime")
     """The accounting time: when this state held, in epoch milliseconds. For a point driven by a booking it is the event's business time; for one driven by a new mark it is the quote's observation time, which is the moment the valuation became true.
@@ -58,7 +58,7 @@ An int64, which forecloses fractional quantities. D1 decided this for v1 and the
 The legacy posVwap UNCHANGED IN VALUE, under an honest name. It is the accounting source of truth, and it is carried alongside the divided positionVwap so a consumer needing exact accounting has it without re-multiplying a rounded price"""
     position_vwap: Decimal = Field(alias="positionVwap")
     """The volume-weighted average price per unit at which the position was acquired, or 0 when flat.
-DERIVED, not carried: signedNotional divided by signedPosition at scale 12, which is the only division the kernel performs for reporting and which no accounting figure is computed from. Zero when flat, because no average price exists; a consumer tells "flat" from "acquired at zero" by reading signedPosition, as on Position"""
+DERIVED, not carried: signedNotional divided by signedPosition at scale 12, which is the only division the kernel performs for reporting and which no accounting figure is computed from. Zero when flat, because no average price exists; a consumer tells "flat" from "acquired at zero" by reading signedPosition, as the original did"""
     cash: Decimal
     """Cash held, from the original unchanged. A booked fact, so always present"""
     cumulative_realized_pnl: Decimal = Field(alias="cumulativeRealizedPnl")

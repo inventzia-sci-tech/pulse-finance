@@ -25,7 +25,7 @@ import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.manager.PositionManagerActor.FailurePolicy;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
-import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
@@ -62,7 +62,7 @@ class EssentialAccountingActorTest {
     private static final Topic<HeartBeat> BEATS = new Topic<>("beats", HeartBeat.class);
     private static final Topic<Instrument> INSTRUMENTS = new Topic<>("instruments", Instrument.class);
     private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
-    private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
+    private static final Topic<PositionState> POSITIONS = new Topic<>("positions", PositionState.class);
     private static final Topic<EventOutcome> OUTCOMES = new Topic<>("outcomes", EventOutcome.class);
 
     private static final AccountingIdentity ALPHA = new AccountingIdentity("alpha", "book1", "CL");
@@ -86,7 +86,7 @@ class EssentialAccountingActorTest {
         assertThat(run.manager.isHalted()).isTrue();
         assertThat(run.manager.manager().trackerFor(ALPHA).orElseThrow().signedPosition())
                 .as("the books stand where they were").isEqualByComparingTo(new BigDecimal("10"));
-        assertThat(run.downstream.positions).extracting(Position::signedPosition)
+        assertThat(run.downstream.positions).extracting(PositionState::signedPosition)
                 .as("downstream saw the position before the failure and nothing after it")
                 .containsExactly(10L);
         assertThat(run.source.beatsSeen).as("the run stopped dispatching at the failure").isEqualTo(2);
@@ -110,7 +110,7 @@ class EssentialAccountingActorTest {
         });
         assertThat(run.manager.isHalted()).isTrue();
         assertThat(run.manager.refusedWhileHaltedCount()).as("the third fill was refused").isEqualTo(1);
-        assertThat(run.downstream.positions).extracting(Position::signedPosition).containsExactly(10L);
+        assertThat(run.downstream.positions).extracting(PositionState::signedPosition).containsExactly(10L);
         assertThat(run.downstream.outcomes).extracting(EventOutcome::outcome)
                 .contains(PositionManagerActor.Outcomes.ACTOR_FAILED,
                           PositionManagerActor.Outcomes.REFUSED_WHILE_HALTED);
@@ -125,7 +125,7 @@ class EssentialAccountingActorTest {
         assertThat(outcome.runStatus()).isEqualTo("completed");
         assertThat(outcome.failures()).as("CONTINUE does not escalate").isEmpty();
         assertThat(run.manager.isHalted()).isFalse();
-        assertThat(run.downstream.positions).extracting(Position::signedPosition)
+        assertThat(run.downstream.positions).extracting(PositionState::signedPosition)
                 .as("the third fill was booked").containsExactly(10L, 15L);
         assertThat(run.downstream.outcomes).extracting(EventOutcome::outcome)
                 .contains(PositionManagerActor.Outcomes.ACTOR_FAILED);
@@ -208,7 +208,7 @@ class EssentialAccountingActorTest {
      */
     private static final class BreakingOnEuro extends PositionManagerActor {
         BreakingOnEuro(FailurePolicy policy) {
-            super(MANAGER, new PositionManager(), POSITIONS, null, OUTCOMES, policy);
+            super(MANAGER, new PositionManager(), POSITIONS, OUTCOMES, policy);
         }
 
         @Override
@@ -220,14 +220,14 @@ class EssentialAccountingActorTest {
     }
 
     private static final class Downstream extends AbstractActor {
-        final List<Position> positions = new CopyOnWriteArrayList<>();
+        final List<PositionState> positions = new CopyOnWriteArrayList<>();
         final List<EventOutcome> outcomes = new CopyOnWriteArrayList<>();
 
         Downstream(String name) { super(name); }
 
         @Override
         public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
-            if (payload instanceof Position p) positions.add(p);
+            if (payload instanceof PositionState p) positions.add(p);
             else if (payload instanceof EventOutcome o) outcomes.add(o);
         }
     }

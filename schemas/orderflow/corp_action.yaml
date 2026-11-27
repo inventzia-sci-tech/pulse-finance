@@ -175,7 +175,7 @@ properties:
       Shares added, positive or negative, at no cost: a share dividend or a rights issue. 0 is the
       neutral addend, matching the old A_CorpAction's neutralAddend.
 
-      Whole units, because Position.signedPosition is an int64 (D1).
+      Whole units, because PositionState.signedPosition is an int64 (D1).
 
   cashAddend:
     type: number

@@ -53,7 +53,7 @@ properties:
     description: >
       The routing key: the canonical encoding of the accounting identity triple
       (strategyId, portfolioId, instrumentId), identical in form to the key Execution, Cost,
-      EventVoid and Position carry. See AccountingIdentity.
+      EventVoid and CorpAction carry. See AccountingIdentity.
 
       Beacon routes one-to-one per (topic, key), so keying on the instrument alone would allow a
       single publisher per instrument and two strategies holding CL would contend for one slot with
@@ -154,7 +154,7 @@ properties:
       DERIVED, not carried: signedNotional divided by signedPosition at scale 12, which is the only
       division the kernel performs for reporting and which no accounting figure is computed from.
       Zero when flat, because no average price exists; a consumer tells "flat" from "acquired at
-      zero" by reading signedPosition, as on Position.
+      zero" by reading signedPosition, as the original did.
 
   cash:
     type: number

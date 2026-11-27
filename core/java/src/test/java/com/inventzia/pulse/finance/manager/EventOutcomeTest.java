@@ -14,7 +14,7 @@ package com.inventzia.pulse.finance.manager;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
-import com.inventzia.pulse.finance.schemas.Position;
+import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
@@ -40,7 +40,7 @@ class EventOutcomeTest {
 
     private static final AccountingIdentity CL_ALPHA =
             new AccountingIdentity("alpha", "book1", "CL");
-    private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
+    private static final Topic<PositionState> POSITIONS = new Topic<>("positions", PositionState.class);
     private static final Topic<EventOutcome> OUTCOMES =
             new Topic<>("outcomes", EventOutcome.class);
     private static final Topic<Execution> FILLS = new Topic<>("fills", Execution.class);
@@ -76,7 +76,7 @@ class EventOutcomeTest {
     void theKeyIsTheComponentSoTwoManagersCanShareATopic() {
         // Beacon routes one-to-one per (topic, key) and refuses a conflicting registration, so a
         // constant key would not crowd two managers together, it would stop the second being
-        // registered at all. The same lesson Position learned when it keyed on instrumentId.
+        // registered at all. The same lesson the published position learned when it keyed on instrumentId.
         Reporting one = new Reporting("alpha-manager");
         Reporting two = new Reporting("beta-manager");
         one.onEvent(FILLS, fill("f1", 10, 1_100L));
@@ -299,7 +299,7 @@ class EventOutcomeTest {
         Reporting() { this("manager"); }
 
         Reporting(String name) {
-            super(name, new PositionManager(), POSITIONS, null, OUTCOMES);
+            super(name, new PositionManager(), POSITIONS, OUTCOMES);
         }
 
         @Override protected void emitOutcome(EventOutcome outcome) {
@@ -307,8 +307,8 @@ class EventOutcomeTest {
             order.add("outcome:" + outcome.outcome());
         }
 
-        @Override protected void emit(Position position) {
-            order.add("position:" + position.signedPosition());
+        @Override protected void emitState(PositionState state) {
+            order.add("position:" + state.signedPosition());
         }
     }
 
@@ -317,11 +317,11 @@ class EventOutcomeTest {
         boolean failing = true;
         boolean failOnlyPositions;
 
-        @Override protected void emit(Position position) {
+        @Override protected void emitState(PositionState state) {
             if (failing || failOnlyPositions) {
                 throw new IllegalStateException("subscriber unavailable");
             }
-            super.emit(position);
+            super.emitState(state);
         }
     }
 

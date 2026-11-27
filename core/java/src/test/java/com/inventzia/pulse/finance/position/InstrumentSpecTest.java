@@ -40,7 +40,7 @@ class InstrumentSpecTest {
     @Test
     void aQuantityScaleTheWireFormatCannotCarryIsRefused() {
         // The invariant: the kernel must not be able to reach a state its own schema cannot
-        // express. Position.signedPosition is int64, so a fractional position is unpublishable.
+        // express. PositionState.signedPosition is int64, so a fractional position is unpublishable.
         // Honouring quantityScale without this check would let a spec declare one anyway, and
         // the failure would surface at publication instead of at construction.
         assertThatThrownBy(() -> new InstrumentSpec("BTC", BigDecimal.ONE, "USD", 8))

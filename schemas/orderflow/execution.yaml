@@ -48,8 +48,9 @@ description: >
   simulation flag keyed off a magic order id; simulation belongs to the exchange simulator. No
   order type, which belongs on the order. No trader, firm or counterparty attribution: that is a
   regulatory axis distinct from accounting attribution, out of scope for v1 rather than forgotten.
-  No publishedTime or receivedTime, matching the CdfBar and Position precedent: publish and receive
-  provenance belongs to the engine's run recording, not to every domain datum.
+  No publishedTime or receivedTime, matching the CdfBar precedent: publish and receive provenance
+  belongs to the engine's run recording, not to every domain datum. (A published PositionState does
+  carry publicationTime, but as its routing time, not as provenance.)
 type: object
 x-version: 1
 

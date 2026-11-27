@@ -143,7 +143,7 @@ public final class InstrumentCatalog {
     /**
      * The projection itself: the reference datum reduced to what the arithmetic needs.
      *
-     * <p>The same relationship {@code PositionSnapshot} has to {@code Position}: a rich
+     * <p>The same relationship {@code PositionSnapshot} has to {@code PositionState}: a rich
      * distributed description on one side, and on the other exactly the values the kernel
      * enforces. Everything else the datum carries, the classification, the venue, the description,
      * the price scale, is for the portfolio layer, for order placement or for a human, and the

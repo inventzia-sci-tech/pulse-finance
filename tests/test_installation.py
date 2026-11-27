@@ -165,16 +165,21 @@ from inventzia.pulse.beacon.core.crosslanguage import jpype_host as jh
 jh.start_jvm()
 import jpype
 from inventzia.pulse.data.datum.codec import to_tagged_json, from_tagged_json
-from inventzia.pulse.finance.schemas.position import Position
+from inventzia.pulse.finance.schemas.position_state import PositionState
 
 VWAP = Decimal("68.47")
-sent = Position(accountingKey="alpha|book1|CL", strategyId="alpha", portfolioId="book1",
-                instrumentId="CL", positionTime=1283630000000, publicationTime=1283630000500,
-                signedPosition=100, positionVwap=VWAP, positionPoint="ID_TRD")
+zero = Decimal("0")
+sent = PositionState(accountingKey="alpha|book1|CL", stateTime=1283630000000,
+                     publicationTime=1283630000500, strategyId="alpha", portfolioId="book1",
+                     instrumentId="CL", currency="USD", positionPoint="ID_TRD",
+                     signedPosition=100, signedNotional=Decimal("6847"), positionVwap=VWAP,
+                     cash=Decimal("-6847"), cumulativeRealizedPnl=zero, cumulativeFees=zero,
+                     cumulativeIncome=zero, cumulativeWithholding=zero,
+                     cumulativeExternalCashFlow=zero, valuationStatus="NO_QUOTE")
 
 # 1. Python -> wire
 envelope = to_tagged_json(sent)
-assert '"com.inventzia.pulse.finance.schemas.Position"' in envelope, envelope
+assert '"com.inventzia.pulse.finance.schemas.PositionState"' in envelope, envelope
 
 # 2. wire -> Java, resolved through the registry from the typeId alone
 # DatumCodec.instance(), the same accessor beacon's own CrossLanguageGateway uses.
@@ -185,26 +190,32 @@ assert str(received.getDatumKey()) == "alpha|book1|CL", received.getDatumKey()
 assert str(received.strategyId()) == "alpha", received.strategyId()
 assert Decimal(str(received.positionVwap())) == VWAP, received.positionVwap()
 # Two distinct times cross intact, and the routing time is the publication time.
-assert int(received.positionTime()) == 1283630000000, received.positionTime()
+assert int(received.stateTime()) == 1283630000000, received.stateTime()
 assert int(received.publicationTime()) == 1283630000500, received.publicationTime()
 assert int(received.getDatumTime()) == 1283630000500, received.getDatumTime()
 
 # 3. Java derives a new datum and sends it back
-PositionJ = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
+PositionJ = jpype.JClass("com.inventzia.pulse.finance.schemas.PositionState")
 BigDecimal = jpype.JClass("java.math.BigDecimal")
-derived = PositionJ(received.accountingKey(), received.strategyId(), received.portfolioId(),
-                    received.instrumentId(), received.positionTime(),
-                    received.publicationTime(), jpype.JLong(-50), received.positionVwap().add(BigDecimal("0.01")), "EOD")
+derived = PositionJ(received.accountingKey(), received.stateTime(), received.publicationTime(),
+                    received.strategyId(), received.portfolioId(), received.instrumentId(),
+                    received.currency(), "EOD", jpype.JLong(-50), received.signedNotional(),
+                    received.positionVwap().add(BigDecimal("0.01")), received.cash(),
+                    received.cumulativeRealizedPnl(), received.cumulativeFees(),
+                    received.cumulativeIncome(), received.cumulativeWithholding(),
+                    received.cumulativeExternalCashFlow(), received.valuationStatus(),
+                    None, None, None, None, None, None, None)
 back = str(codec.toTaggedJson(derived))
 
 # 4. wire -> Python
 decoded = from_tagged_json(back)
-assert type(decoded) is Position, type(decoded)
+assert type(decoded) is PositionState, type(decoded)
 assert decoded.instrument_id == "CL"
 assert decoded.signed_position == -50
 assert decoded.position_vwap == Decimal("68.48"), decoded.position_vwap
 assert decoded.position_point == "EOD"
-assert decoded.position_time == 1283630000000, decoded.position_time
+assert decoded.state_time == 1283630000000, decoded.state_time
+assert decoded.mark_price is None, "absent stays absent, not zero"
 assert decoded.publication_time == 1283630000500, decoded.publication_time
 print("EVENT ROUND TRIP EXACT", decoded.position_vwap)
 """)
@@ -217,7 +228,7 @@ def test_a_finance_datum_is_delivered_through_the_java_engine(finance_only_insta
 
     The codec round trip proves the wire format but bypasses gateways, routing and dispatch,
     all of which could break while it stayed green. Here a Python source gateway publishes
-    ``Position`` datums, the **Java** engine and time machine order and route them, and a Python
+    ``PositionState`` datums, the **Java** engine and time machine order and route them, and a Python
     actor receives them, with every decimal exact after crossing in both directions.
 
     Still outstanding, deliberately: a *Java actor* deriving and republishing a finance datum.
@@ -253,10 +264,13 @@ for required in ("com.inventzia.pulse.finance", "com.acme.telemetry"):
 
 # Both type sets usable, both exact.
 BigDecimal = jpype.JClass("java.math.BigDecimal")
-Position = jpype.JClass("com.inventzia.pulse.finance.schemas.Position")
+PositionState = jpype.JClass("com.inventzia.pulse.finance.schemas.PositionState")
 Widget = jpype.JClass("com.acme.telemetry.schemas.WidgetReading")
-pos = Position("alpha|book1|CL", "alpha", "book1", "CL",
-               jpype.JLong(1), jpype.JLong(1), jpype.JLong(-5), BigDecimal("68.47"), "EOD")
+zero = BigDecimal("0")
+pos = PositionState("alpha|book1|CL", jpype.JLong(1), jpype.JLong(1), "alpha", "book1", "CL",
+                    "USD", "EOD", jpype.JLong(-5), BigDecimal("-342.35"), BigDecimal("68.47"),
+                    BigDecimal("342.35"), zero, zero, zero, zero, zero, "NO_QUOTE",
+                    None, None, None, None, None, None, None)
 wid = Widget("W-1", jpype.JLong(2), BigDecimal("0.000000000001"))
 assert Decimal(str(pos.positionVwap())) == Decimal("68.47")
 assert Decimal(str(wid.value())) == Decimal("0.000000000001")

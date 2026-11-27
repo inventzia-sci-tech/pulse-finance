@@ -36,7 +36,7 @@ import java.util.Set;
  * <h2>Quantities are integral</h2>
  * <p>{@link BigDecimal} carries them so that settling D1 does not change the type, but a
  * non-integral quantity is <em>rejected</em>. The reason is a contract, not a preference: the
- * generated {@code Position} datum declares {@code signedPosition} as {@code int64}, so a
+ * generated {@code PositionState} datum declares {@code signedPosition} as {@code int64}, so a
  * fractional position could not be published faithfully. Refusing it here means the kernel cannot
  * reach a state its own wire format cannot express. Relaxing one requires relaxing both, together,
  * as a wire version bump.
@@ -391,7 +391,7 @@ public final class PositionTracker {
             }
         }
 
-        // The position must be publishable before anything is committed: Position.signedPosition
+        // The position must be publishable before anything is committed: PositionState.signedPosition
         // is int64, and a tracker that overflows it has reached a state its own wire format cannot
         // express.
         requirePublishable(nextPosition, "resulting position");
@@ -553,7 +553,7 @@ public final class PositionTracker {
      *
      * <p><b>Whole units only, and a remainder is refused rather than truncated.</b> A
      * three-for-two split of five units would yield seven and a half, which D1 forbids: the
-     * position would not fit {@code Position.signedPosition}, an int64. Real venues settle that
+     * position would not fit {@code PositionState.signedPosition}, an int64. Real venues settle that
      * remainder in cash, which is a cash-in-lieu policy this kernel has no input for, so the
      * event is refused and named rather than silently rounded. Truncating it would quietly destroy
      * value, which is exactly what the legacy {@code (long)} cast did.
@@ -584,7 +584,7 @@ public final class PositionTracker {
                     "a split of " + aftUnit + " for " + preUnit + " leaves a fractional position: "
                     + signedPosition.toPlainString() + " becomes "
                     + scaled.toPlainString() + "/" + preUnit + ". Whole units only, because "
-                    + "Position.signedPosition is an int64 (D1); the remainder a venue would "
+                    + "PositionState.signedPosition is an int64 (D1); the remainder a venue would "
                     + "settle in cash needs a cash-in-lieu input this kernel does not have. "
                     + "Refused rather than truncated: truncating destroys value silently.");
         }
@@ -726,7 +726,7 @@ public final class PositionTracker {
      * Per-unit VWAP of the open position, or empty when flat.
      *
      * <p>Empty rather than zero: a flat position has no average price, and returning zero invites a
-     * caller to report "VWAP 0.00" in a statement. Note that the generated {@code Position} datum
+     * caller to report "VWAP 0.00" in a statement. Note that the generated {@code PositionState} datum
      * publishes {@code 0} for a flat position, as the original did - see
      * {@code schemas/position.yaml} for that conversion and why it is safe (the datum also carries
      * {@code signedPosition}, so "flat" remains distinguishable from "acquired at zero").
@@ -915,7 +915,7 @@ public final class PositionTracker {
     }
 
     /**
-     * A position must fit {@code int64}, because that is what {@code Position.signedPosition}
+     * A position must fit {@code int64}, because that is what {@code PositionState.signedPosition}
      * declares.
      *
      * <p>Checked on the <em>resulting</em> position before any commit, and on opening and restored
@@ -927,7 +927,7 @@ public final class PositionTracker {
         if (position.compareTo(LONG_MAX) > 0 || position.compareTo(LONG_MIN) < 0) {
             throw new IllegalArgumentException(
                     what + " does not fit int64: " + position.toPlainString()
-                    + ". Position.signedPosition is int64, so this position could not be "
+                    + ". PositionState.signedPosition is int64, so this position could not be "
                     + "published (D1).");
         }
         return position;

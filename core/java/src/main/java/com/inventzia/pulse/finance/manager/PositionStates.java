@@ -91,7 +91,7 @@ public final class PositionStates {
                 positionPoint,
                 tracker.signedPosition().longValueExact(),
                 tracker.signedNotional(),
-                // Flat publishes 0, as Position does: no average price exists, and a consumer
+                // Flat publishes 0, as the original did: no average price exists, and a consumer
                 // tells flat from acquired-at-zero by reading signedPosition.
                 tracker.vwap().orElse(BigDecimal.ZERO),
                 tracker.cash(),

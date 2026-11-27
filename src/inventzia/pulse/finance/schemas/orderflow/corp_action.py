@@ -58,7 +58,7 @@ Two integers rather than a decimal multiplier: see the note on the type. The old
     """The units held after, in the share ratio. A two-for-one split is preUnit 1, aftUnit 2; a one-for-three reverse split is preUnit 3, aftUnit 1"""
     share_addend: int = Field(alias="shareAddend")
     """Shares added, positive or negative, at no cost: a share dividend or a rights issue. 0 is the neutral addend, matching the old A_CorpAction's neutralAddend.
-Whole units, because Position.signedPosition is an int64 (D1)"""
+Whole units, because PositionState.signedPosition is an int64 (D1)"""
     cash_addend: Decimal = Field(alias="cashAddend")
     """The NET cash this distribution moves: what actually arrives, or is debited. 0 is neutral.
 Exactly grossIncomeAmount minus withholdingAmount, and the manager refuses the message if it is not: three amounts that can disagree are three chances for the books to be wrong in a way nothing detects, so the redundancy is checked rather than trusted.

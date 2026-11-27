@@ -15,7 +15,6 @@ import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
 import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
-import com.inventzia.pulse.finance.schemas.Position;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
@@ -36,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Nothing here re-tests a booking decision, because those belong to {@link PositionManagerTest}
  * and are provable without an engine. What is tested here is that each payload type reaches the
- * right {@code accept}, that an applied booking publishes a {@link Position} carrying the
+ * right {@code accept}, that an applied booking publishes a {@link PositionState} carrying the
  * tracker's state under the schema's own conversion contract, and that a payload nobody handles is
  * reported rather than swallowed.
  *
@@ -48,16 +47,16 @@ class PositionManagerActorTest {
 
     private static final AccountingIdentity CL_ALPHA =
             new AccountingIdentity("alpha", "book1", "CL");
-    private static final Topic<Position> POSITIONS = new Topic<>("positions", Position.class);
+    private static final Topic<PositionState> POSITIONS = new Topic<>("positions", PositionState.class);
 
     /** Captures what would have been published, and what was not applied. */
     private static final class Capturing extends PositionManagerActor {
-        final List<Position> published = new ArrayList<>();
+        final List<PositionState> published = new ArrayList<>();
         final List<IngestionResult> notApplied = new ArrayList<>();
 
-        Capturing(PositionManager m, Topic<Position> topic) { super("positions", m, topic); }
+        Capturing(PositionManager m, Topic<PositionState> topic) { super("positions", m, topic); }
 
-        @Override protected void emit(Position p) { published.add(p); }
+        @Override protected void emitState(PositionState p) { published.add(p); }
         @Override protected void onNotApplied(IngestionResult r, Datum payload) {
             notApplied.add(r);
         }
@@ -89,13 +88,13 @@ class PositionManagerActorTest {
         assertThat(a.appliedCount()).isOne();
         assertThat(a.published).hasSize(1);
 
-        Position p = a.published.get(0);
+        PositionState p = a.published.get(0);
         assertThat(p.instrumentId()).isEqualTo("CL");
         assertThat(p.signedPosition()).isEqualTo(10L);
         assertThat(p.positionVwap()).isEqualByComparingTo(new BigDecimal("50"));
         assertThat(p.positionPoint()).as("the original's code for a trade-driven point")
                 .isEqualTo("ID_TRD");
-        assertThat(p.positionTime()).as("the event's own time, not a clock reading")
+        assertThat(p.stateTime()).as("the event's own time, not a clock reading")
                 .isEqualTo(1_100L);
     }
 
@@ -110,7 +109,7 @@ class PositionManagerActorTest {
         a.onEvent(new Topic<>("costs", Cost.class), c);
 
         assertThat(a.published).hasSize(1);
-        Position p = a.published.get(0);
+        PositionState p = a.published.get(0);
         assertThat(p.positionPoint()).isEqualTo("CASHFLOW");
         assertThat(p.signedPosition()).as("a charge moves cash, not the position").isEqualTo(10L);
         assertThat(a.manager().trackerFor(CL_ALPHA).orElseThrow().cumulativeFees())
@@ -119,14 +118,14 @@ class PositionManagerActorTest {
 
     @Test
     void aFlatPositionPublishesZeroVwapAsTheSchemaRequires() {
-        // The conversion contract stated on Position's own fields: the kernel reports an absent
+        // The conversion contract stated on PositionState's own fields: the kernel reports an absent
         // VWAP for a flat position because no average price exists, and this datum publishes 0,
         // as the original did. A reader tells "flat" from "acquired at zero" by signedPosition.
         Capturing a = readyActor();
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "SELL", 10, "55"));
 
-        Position flat = a.published.get(a.published.size() - 1);
+        PositionState flat = a.published.get(a.published.size() - 1);
         assertThat(flat.signedPosition()).isZero();
         assertThat(flat.positionVwap()).isEqualByComparingTo(BigDecimal.ZERO);
     }
@@ -328,10 +327,10 @@ class PositionManagerActorTest {
 
         a.failing = false;
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-2", "BUY", 7, "50"));
-        assertThat(a.delivered).extracting(Position::signedPosition).containsExactly(17L);
+        assertThat(a.delivered).extracting(PositionState::signedPosition).containsExactly(17L);
 
         a.republishUnpublished();
-        assertThat(a.delivered).extracting(Position::signedPosition)
+        assertThat(a.delivered).extracting(PositionState::signedPosition)
                 .as("the lost point reports 10, the position as it then stood, not today's 17")
                 .containsExactly(17L, 10L);
     }
@@ -345,7 +344,7 @@ class PositionManagerActorTest {
 
         assertThat(a.unpublished()).hasSize(2);
         assertThat(a.republishUnpublished()).isZero();
-        assertThat(a.unpublished()).extracting(Position::signedPosition)
+        assertThat(a.unpublished()).extracting(PositionState::signedPosition)
                 .as("still both, still oldest first")
                 .containsExactly(10L, 11L);
     }
@@ -353,13 +352,13 @@ class PositionManagerActorTest {
     /** Publishes into a list, but fails while {@code failing} is set. */
     private static final class Failing extends PositionManagerActor {
         boolean failing = true;
-        final List<Position> delivered = new ArrayList<>();
+        final List<PositionState> delivered = new ArrayList<>();
 
-        Failing(PositionManager m, Topic<Position> topic) { super("positions", m, topic); }
+        Failing(PositionManager m, Topic<PositionState> topic) { super("positions", m, topic); }
 
-        @Override protected void emit(Position p) {
+        @Override protected void emitState(PositionState p) {
             if (failing) {
-                super.emit(p);         // publish() throws unregistered, exercising the real path
+                super.emitState(p);         // publish() throws unregistered, exercising the real path
             } else {
                 delivered.add(p);
             }
@@ -439,8 +438,8 @@ class PositionManagerActorTest {
 
     @Test
     void aBookingAlsoProducesAStatePoint() {
-        // Both views are published from one booking: Position is the compact one the original
-        // emitted on every change, PositionState the full one that carries valuation.
+        // A booking publishes its state point straight away, whether or not anything has valued
+        // it yet: what is booked is required, what is valued is nullable behind valuationStatus.
         StateCapturing a = new StateCapturing(new PositionManager());
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
@@ -465,7 +464,7 @@ class PositionManagerActorTest {
 
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
 
-        assertThat(a.published).extracting(Position::signedPosition)
+        assertThat(a.published).extracting(PositionState::signedPosition)
                 .as("10 then 17, not 17 twice")
                 .containsExactly(10L, 17L);
         assertThat(a.manager().unannouncedUpdates()).isEmpty();
@@ -485,7 +484,7 @@ class PositionManagerActorTest {
         assertThat(m.unannouncedUpdates()).hasSize(2);
 
         assertThat(a.adoptRecoveredPublications()).isEqualTo(2);
-        assertThat(a.published).extracting(Position::signedPosition).containsExactly(10L, 17L);
+        assertThat(a.published).extracting(PositionState::signedPosition).containsExactly(10L, 17L);
     }
 
     @Test
@@ -497,7 +496,7 @@ class PositionManagerActorTest {
         a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 10, "70"));
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
 
-        assertThat(a.published).extracting(Position::positionVwap)
+        assertThat(a.published).extracting(PositionState::positionVwap)
                 .as("50 when the first applied, 60 blended after the second")
                 .containsExactly(new BigDecimal("50.000000000000"),
                                  new BigDecimal("60.000000000000"));
@@ -513,7 +512,7 @@ class PositionManagerActorTest {
         a.onEvent(new Topic<>("fills", Execution.class), fill("b1", "BUY", 10, "50"));
         a.onEvent(new Topic<>("fills", Execution.class), fill("b2", "BUY", 7, "50"));
 
-        assertThat(a.published).extracting(Position::signedPosition).containsExactly(10L, 17L);
+        assertThat(a.published).extracting(PositionState::signedPosition).containsExactly(10L, 17L);
     }
 
     @Test
@@ -529,7 +528,7 @@ class PositionManagerActorTest {
 
         a.failing = false;
         assertThat(a.republishUnpublished()).isEqualTo(2);
-        assertThat(a.delivered).extracting(Position::signedPosition).containsExactly(10L, 17L);
+        assertThat(a.delivered).extracting(PositionState::signedPosition).containsExactly(10L, 17L);
     }
 
     /** Captures published states, with no position topic so only states are observed. */
@@ -537,7 +536,7 @@ class PositionManagerActorTest {
         final List<PositionState> states = new ArrayList<>();
 
         StateCapturing(PositionManager m) {
-            super("positions", m, null, new Topic<>("states", PositionState.class));
+            super("positions", m, new Topic<>("states", PositionState.class));
         }
 
         @Override protected void emitState(PositionState s) { states.add(s); }
@@ -555,10 +554,10 @@ class PositionManagerActorTest {
                 null, null, null, null, null, null, null, null, null));
 
         assertThat(a.manager().trackers()).hasSize(2);
-        // Both publications carry instrumentId "CL" as their routing key, which is the limitation
-        // recorded on the class: Position predates the accountingKey decision, so on one topic
-        // these two would contend for the same (topic, key) routing slot.
-        assertThat(a.published).extracting(Position::instrumentId).containsExactly("CL", "CL");
-        assertThat(a.published).extracting(Position::signedPosition).containsExactly(10L, -4L);
+        // Same instrument, two accounting identities: both carry instrumentId "CL" as a field,
+        // and each is keyed on its own accountingKey, so on one topic they do not contend for the
+        // same (topic, key) routing slot.
+        assertThat(a.published).extracting(PositionState::instrumentId).containsExactly("CL", "CL");
+        assertThat(a.published).extracting(PositionState::signedPosition).containsExactly(10L, -4L);
     }
 }
