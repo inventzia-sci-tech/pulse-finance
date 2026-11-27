@@ -731,50 +731,36 @@ Measured at `556863c`.
 
 ### Open
 
+Refreshed 2026-11-27; the status table above is the detail, this is the short list.
+
 1. **Publication, not installation.** The installed wheel and JAR experience is implemented and
-   verified in a clean environment outside the checkout, and the acceptance tests run rather than
-   skip. What remains is that publishing finance requires a published pulse-beacon carrying
-   `jvm_classpath` discovery; development and CI pin a pushed beacon commit and build its wheel, and
-   the `execution` extra's floor must become a real published version, tested through that
-   declaration, before finance is published.
-2. **D5 confirmation, and the open halves of D2 and D4.** D1, D2, D3, D4a and D4c are decided and
-   implemented; D5 is not. Its prerequisite, essential-actor failure propagation in Beacon, is met
-   as of beacon `867b438`.
-   D2 still needs supported input scales and magnitudes, settlement semantics and persistence
-   round-trip verification. D4b and D4d remain open, as four protocol items enumerated in
-   `docs/spec-accounting-decisions.md`.
-3. ~~**PositionState**~~: written, with valuation nullable behind `valuationStatus`. The
-   checkpoint remains a separate recovery contract, a file rather than a schema, and
-   `PositionSnapshot` is its accounting half.
+   verified in a clean environment outside the checkout, and remote CI is green. What remains is
+   that publishing finance requires a published pulse-beacon (0.4.0, carrying `jvm_classpath`
+   discovery and `ActorFailurePolicy`); CI pins a pushed beacon commit, and the `execution` extra's
+   floor must become that published version before finance is published.
+2. **D5 confirmation.** Its prerequisite, essential-actor failure in pulse-beacon, is met as of
+   beacon `867b438`, and the manager is registered `ESSENTIAL` in the scenario.
+3. **D4d, retention.** Every applied id is kept, so the checkpoint grows over a chain of runs.
+   Bounding it needs a scoped business-event sequence or a redelivery contract.
+4. **D2's open half**: supported input scales and magnitudes, and settlement semantics.
+5. **Deferred, named**: `EventVoid` application (replay with exclusion), receivables and payables,
+   quote staleness and a quote's own pricing basis, a generic CSV sink in pulse-beacon to replace the
+   finance-local `StateCsv`, journal segmentation for multi-day live runs, and Python actors under
+   `ESSENTIAL` (the Python streamer still catches handler errors itself).
+6. **Later integration**: the portfolio layer, the order-lifecycle family, and a first real adapter.
 
-4. ~~**Fill and corporate-action datums, and the journal.**~~ All three exist and are tested:
-   `Execution`, `CorpAction` and `EventJournal`. What replaces this item is the **two-times
-   question on `Position`**: until a published position separates the accounting time of the
-   transition from the bus time of the publication, a release across a tick boundary and every
-   recovered pending publication are booked but unsendable. See the open-defect row above.
-5. **Later integration**: actor wrapper, portfolio
-   layer and the documented generator/packaging improvements. Enum support is optional for the
-   initial string-code representation, not a prerequisite for PositionState.
-
-**Repository baseline:** implementation, specs and build scaffolding are now committed. The working
-tree was clean at the start of this status refresh; the earlier "nothing committed" note is obsolete.
+Closed since the previous list: `PositionState`; the fill, corporate-action and journal datums;
+the two times on a published point; the remaining D4 protocol items (D4b); persistence tied to the
+run lifecycle (D4e); and the removal of `Position`.
 
 ### Next
 
 Proceed in this order:
 
-1. ~~**Close the installation criterion.**~~ Done: discovery, an exact round trip and engine
-   delivery are all proven from installed wheels in a clean environment, with the acceptance tests
-   running rather than skipping and the build guards enforced in CI's `installation` job.
-2. **Confirm D1–D5.** Record the accepted scope and policies in the accounting spec, distinguishing
-   implemented decisions from deferred capabilities. In particular, finish D2's persistence and
-   settlement contract and decide D4's sequence scope/order, atomic checkpoint boundary, fee
-   deduplication, collection storage, instrument metadata versioning and ID-retention guarantees.
-   Confirm D5 before designing the actor wrapper.
-3. **Implement PositionState once D2/D4 are settled and F1–F4 are confirmed.** Write its YAML,
-   generate both bindings, define the kernel-to-view conversion and test decimal/SQL round trips.
-   Keep it a published view; do not use it as a recovery record or treat its completion as completion
-   of PositionCheckpoint persistence.
+1. **Confirm D5**, then finish the actor wrapper's remaining events against it.
+2. **Release pulse-beacon 0.4.0** and move finance's dependency floor and CI pin onto it.
+3. **Decide D4d**, before checkpoints of long-lived chains become large.
+4. **Start the portfolio layer** above `PositionManager`, consuming `PositionState`.
 
 The corrected notional-based arithmetic, scale-12 HALF_EVEN division, atomic trade application and
 int64 range checks are already implemented and tested. The next numerical work is confirmation and

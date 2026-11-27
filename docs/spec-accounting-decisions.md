@@ -1,9 +1,9 @@
 # Spec: accounting decisions D1–D5
 
-**Status: proposed, awaiting confirmation.** Each decision below has a recommended answer, chosen to
-be the narrowest defensible one for a first release. Nothing here is implemented beyond what the
-kernel already does; where the kernel's current behaviour is a *placeholder* for a decision, that is
-said explicitly.
+**Status, 2026-11-27.** D1, D2's numerical policy, D3, D4a, D4b, D4c and D4e are decided and
+implemented; D4d (retention) is open; D5 awaits confirmation. Each section says which. Every
+recommendation was chosen to be the narrowest defensible one for a first release, and where current
+behaviour is a *placeholder* for a decision, that is said explicitly.
 
 These five were extracted in `../initialtransitioning.md` because each reaches into both the
 generated schemas and the arithmetic kernel, and retrofitting any of them means a wire version bump.
@@ -332,7 +332,8 @@ order, it does not establish one.
 | `instrument` | the whole `InstrumentSpec` (`instrumentId`, `multiplier`, `currency`, `quantityScale`), not the multiplier alone: D1 put currency and quantity scale on the spec and the kernel enforces both |
 | `appliedEventIds` | one set across every mutating input, not executions alone (D4a); without it the first replayed event after recovery is counted twice |
 
-**Still to add**: the last-applied journal position, and the triple identity.
+**Both now carried** beside it: the journal id and the last applied journal position (D4b), and
+accounting keyed by the triple identity (D4a).
 
 ### D4c: the checkpoint is a file. DECIDED
 
@@ -345,7 +346,8 @@ an array, which a scalar SQL column cannot do at all.
 
 It follows that the **published view** and the **recovery record** are different artifacts, a
 distinction `spec-position-state.md` also draws. `PositionState` is the view, and it may well go to
-SQL for history. A checkpoint is not an event anyone subscribes to, and is not a datum.
+SQL for history; per run it already goes to a CSV for analysis (D4e). A checkpoint is not an event
+anyone subscribes to, and is not a datum.
 
 **The old system had the right store.** It wrote CSV state files per strategy. What was wrong was
 the record and the write, not the storage:
@@ -460,14 +462,95 @@ the collection of trackers. The old system keyed by instrument alone and let the
 the strategy; making the triple explicit removes that implicit dependence on naming, without giving
 the arithmetic an identity it never uses.
 
-### Still open: D4b and D4d
+### D4b: the replay boundary and the recovery protocol. DECIDED and implemented
+
+The protocol below, built as `EventJournal`, `ManagerCheckpoint` and `PositionManager.restore`, and
+pinned by `RecoveryEquivalenceTest`: a run interrupted mid-sequence reaches a state identical in every
+tracker field, event state, incident and mark to running straight through.
+
+- **The journal is written by the manager, in application order**, as a step of its own transition,
+  not by a subscriber: a held fill is applied when its instrument arrives, so dispatch order is not
+  application order. Write-ahead on every offer, so replay is re-offering through the ordinary
+  `accept` overloads, not a recovery-only branch.
+- **A generated journal id** in the header, recorded by every checkpoint beside its position, so an
+  offset cannot be read against a different or recycled journal.
+- **A torn tail is repaired on open**, by cutting back to the last complete record, and a complete
+  record that will not decode is corruption and refuses to open. Opened **read-only** for replay of
+  another run's journal, nothing is repaired: the interrupted record is skipped instead (D4e).
+- **Coherent capture**: `checkpoint()` syncs the journal first, then captures state and position as
+  one observation on the single dispatch thread, so no checkpoint names a position beyond the durable
+  one. Temp-then-rename then makes the replacement atomic; both properties are needed (D4c).
+- **The durable boundary is a position, not a flush**: the journal reports a durable position, and
+  under `PER_EVENT` durability no booking is announced before it is covered (D4e).
+- **What is owed survives a restart.** Every booking not yet published is an unannounced update in
+  the checkpoint; a restored publisher delivers them. Checkpoint **version 4**, with one published
+  view per booking; older files migrate on read.
+
+### Still open: D4d
 
 | | Decides | Blocks |
 |---|---|---|
-| **D4b** | the replay boundary: the journal's write order and identity, and coherent capture of state with position | when a checkpoint is valid |
-| **D4d** | retention: every id kept in v1; bounding it needs a scoped business-event sequence or a redelivery contract | operational safety |
+| **D4d** | retention: every id kept in v1; bounding it needs a scoped business-event sequence or a redelivery contract | operational safety, and the size of a checkpoint over a long chain of runs (D4e) |
 
-### D4 is not yet a complete protocol: four things still unspecified
+### D4e: persistence across runs: one folder per run, chained by resume. DECIDED 2026-11-27
+
+**Decided with the original author, and implemented as `ManagerStore`.**
+
+**One view is published.** `PositionState` only. The compact `Position` it used to accompany carried a
+subset of the same fields and added a second publication per event that could succeed or fail
+independently, which is where the per-output obligations and both recovery-delivery defects came
+from. A revaluation is told from a booking by `positionPoint` (`ID_MARK`). The portfolio-level
+aggregate is the portfolio layer's, later.
+
+**JSON for recovery, CSV for analysis.** The journal and checkpoint hold mixed record types with
+nullable fields and exact decimals, must be lossless, and are read by nothing but a restore: JSON.
+The analysis trail is a flat, homogeneous table: CSV, as the original manager's per-strategy state
+file was, with RFC 4180 quoting, decimals as written and absent as empty.
+
+**One folder per run, never appended across runs.** Inside the run folder, a subfolder per manager,
+named after it so two managers in one run cannot collide:
+
+```
+<run>/<name>/
+  <name>-checkpoint-start.json   the state this run started from: empty, or resumed
+  <name>-checkpoint.json         the latest state, replaced atomically; the final one at shutdown
+  <name>-journal.jsonl           this run's inputs only, starting empty
+  <name>-states.csv              every published state, for analysis
+```
+
+**A restart is a new run.** It reads its predecessor's latest checkpoint, replays that run's journal
+past it (non-empty only after a crash), writes the result as its own start checkpoint and begins an
+empty journal. Each checkpoint records the run folder it resumed from, so the history is the chain of
+run folders, and each folder can be audited alone: its start checkpoint plus its journal reproduce
+its final checkpoint. **The predecessor's folder is only read**, its journal opened read-only, because
+that run's record must stay as that run left it.
+
+**When it writes**: the start checkpoint when the actor starts, after the engine has created the run
+folder; a checkpoint every N bookings if configured; the final one at shutdown and, best-effort, on
+abort, since an essential failure halts the books at exactly the state to resume from. A resumed
+actor delivers what its predecessor still owed on its first dispatch, under the new run's clock.
+
+**Durability is explicit, not inferred.** `PER_EVENT`, the default, forces every booking to disk
+before it is announced. `AT_CHECKPOINT` forces only at checkpoints, so a host failure can lose
+bookings announced since the last one: right for a replay, which can be run again, wrong for a live
+run. An actor cannot see the engine's operating mode, and silently relaxing durability on a guess is
+the wrong default to get wrong.
+
+**Not decided here**: the checkpoint still grows over a chain, because it carries every applied id
+(D4d), and a live run of several days has one long journal, which can be segmented later without
+changing this layout.
+
+### The four protocol items, and where each stands
+
+| Item | Status |
+|---|---|
+| 1. The journal and its offset | **Implemented** (D4b): `EventJournal`, written by the manager in application order, with identity, partial-tail handling and a durable position. Rotation is not needed within one run's folder (D4e) |
+| 2. Coherent capture | **Implemented** (D4b): sync first, then one observation |
+| 3. Instrument metadata version | **Accepted limitation**, by D1 |
+| 4. Retention | **Open** (D4d): every id kept in v1 |
+
+The reasoning below is kept as it was written, because it is why the implementation is shaped as it
+is.
 
 The recovery protocol itself, to be specified against the points below:
 
@@ -501,10 +584,11 @@ generation**, so a checkpoint's offset cannot be read against a different or rec
 **rotation**, so the boundary survives the file it points into being closed; **partial-tail
 handling**, since the last record after a crash may be truncated and must be discarded rather than
 parsed; and **checkpoint durability** itself, which is ordered after the journal prefix it
-references and not before. Three further things are missing before any of it can be exercised. There is no datum type for a
-fill, so nothing is journalled today.
+references and not before. (When this was written there was no datum type for a fill, so nothing was
+journalled; all of it is now implemented, see D4b.)
 
-Beacon's `JsonlWriterGateway` cannot serve as the journal as it stands, but the reason is not its
+Beacon's `JsonlWriterGateway` could not serve as the journal, which is why `EventJournal` exists in
+finance, and the reason was not its
 batch size. **Flushing is not synchronisation**: `BufferedWriter.flush()` hands bytes to the
 operating system, which is enough to survive the process dying and not enough to survive the host
 or power failing. So the gateway's flush every 100 events bounds only the process-crash case, to
@@ -610,8 +694,8 @@ rather than assumed. Plus the same test with several events at one timestamp.
 | D1 | `InstrumentSpec` beside the events; whole-unit quantities in v1 | none (multiplier is already a constructor argument) |
 | D2 | exact addition; division at scale 12 `HALF_EVEN`; persisted 12; presentation per-currency | **Implemented**: scale-12 division and notional-based PnL; policy confirmation and persistence verification remain open |
 | D3 | the reconciliation identity: realized, unrealized change, income, withholding, fees, basis adjustment | none (implemented and enforced) |
-| D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file | **yes**, partly implemented; the journal does not exist and four items remain unspecified, so not yet a protocol |
-| D5 | event-driven; synchronous read is an unguaranteed convenience | none yet (actor wrapper does not exist) |
+| D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file; one folder per run, chained by resume (D4e) | **Implemented** (D4a, D4b, D4c, D4e); retention (D4d) open, instrument versioning an accepted limitation |
+| D5 | event-driven; synchronous read is an unguaranteed convenience | awaiting confirmation; its prerequisite, essential-actor failure in pulse-beacon, is met |
 
 D2 and D4 are the two that block `PositionState`, because they decide its scales and whether it is a
 recovery record at all. See `spec-position-state.md`.
