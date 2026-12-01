@@ -1,0 +1,20 @@
+# The recorded scenario's run configuration (pulse-beacon docs/pulse-run-config.md).
+#
+# The scenario replays 99 seconds from 2026-03-02T14:30:00Z, so the valuation points are compressed
+# into that window: a day's start, two intraday points and its end, a few seconds apart. Each falls
+# between two of the scenario's beats (every 5 s from 14:30:02), so what it values is unambiguous.
+# Quote times, like every time here, are quoted: unquoted, YAML 1.1 reads 14:30 as a number.
+run:
+  app: PositionManagerActorEngineRun
+components:
+  PositionManager:
+    kind: finance.position-server
+    valuation:
+      sod: "14:30:09Z"       # after the held fills are released (17 units), before any quote
+      intraday: PT15S        # on the 15 s grid strictly between SOD and EOD: 14:30:15 and 14:30:30
+      eod: "14:30:40Z"       # after the split, the post-split quote and the last fill (39 units)
+      onEveryQuote: false    # quotes update the mark; states are published at bookings and points
+    failure: HALT
+    store:
+      durability: PER_EVENT
+      checkpointAtEod: true  # so the end of day is a resume point

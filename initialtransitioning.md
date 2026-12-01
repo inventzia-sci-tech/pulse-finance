@@ -581,7 +581,9 @@ Retained for the record, but **not** to be implemented as written:
 
 Status refreshed on **2026-12-01**, with valuation points and run configuration added. Local
 verification: **331 Java tests** and **55 Python tests** green, installed-package acceptance included,
-and the recorded scenario passes all 39 of its checks across two chained runs. Remote CI was first
+and the recorded scenario passes all 49 of its checks across two chained runs. It now runs from a
+run configuration file (`src/test/resources/PositionManagerActorEngineRun.yaml`) that compresses a
+day's valuation points into its 99-second window, SOD, two IDY and EOD, and saves `config.yaml`. Remote CI was first
 observed green on 2026-11-26.
 
 | Item | State |
@@ -747,7 +749,7 @@ Refreshed 2026-11-27; the status table above is the detail, this is the short li
 5. **Deferred, named**: `EventVoid` application (replay with exclusion), receivables and payables,
    quote staleness (including restored marks after a restart) and a quote's own pricing basis,
    a trading calendar for valuation points (D6 runs every calendar day), a valuation day across
-   midnight, the recorded scenario exercising a run configuration and valuation clock, a generic CSV sink in pulse-beacon to replace the
+   midnight, a generic CSV sink in pulse-beacon to replace the
    finance-local `StateCsv`, journal segmentation for multi-day live runs, and Python actors under
    `ESSENTIAL` (the Python streamer still catches handler errors itself).
 6. **Later integration**: the portfolio layer, the order-lifecycle family, and a first real adapter.

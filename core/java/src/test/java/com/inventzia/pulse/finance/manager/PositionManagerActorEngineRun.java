@@ -22,6 +22,7 @@ import com.inventzia.pulse.beacon.core.MultiClientEngine;
 import com.inventzia.pulse.beacon.core.RunInfo;
 import com.inventzia.pulse.beacon.core.Slf4jReporter;
 import com.inventzia.pulse.beacon.core.Topic;
+import com.inventzia.pulse.beacon.core.config.RunConfig;
 import com.inventzia.pulse.beacon.core.examples.RunUtils;
 import com.inventzia.pulse.beacon.core.gateway.periodic.HeartBeatGateway;
 import com.inventzia.pulse.beacon.core.run.RunLayout;
@@ -95,8 +96,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *   mvn -q -f core/java/pom.xml dependency:build-classpath \
  *       -Dmdep.includeScope=test -Dmdep.outputFile=/tmp/cp.txt
  *   java -cp "core/java/target/test-classes:core/java/target/classes:$(cat /tmp/cp.txt)" \
- *       com.inventzia.pulse.finance.manager.PositionManagerActorEngineRun [outputRoot]
+ *       com.inventzia.pulse.finance.manager.PositionManagerActorEngineRun [outputRoot] [config.yaml]
  * </pre>
+ *
+ * <p>The run configuration defaults to {@code PositionManagerActorEngineRun.yaml} beside this class
+ * in test resources, which compresses a day's valuation points into the 99-second window; the
+ * resolved configuration is saved in the run folder as {@code config.yaml}.
  *
  * <p>Exits 0 when the run reproduced every expected state and 1 when it did not, so it is usable as
  * a smoke check; the recording and the narration are the point.
@@ -149,6 +154,17 @@ public final class PositionManagerActorEngineRun {
         Path root = args.length > 0 && !args[0].isBlank() ? Path.of(args[0].trim()) : null;
 
         // ------------------------------------------------------------------
+        // Configuration: a file given as the second argument, else the one beside this class
+        // ------------------------------------------------------------------
+        RunConfig config = args.length > 1 && !args[1].isBlank()
+                ? RunConfig.load(Path.of(args[1].trim()))
+                : RunConfig.parse(new String(PositionManagerActorEngineRun.class
+                        .getResourceAsStream("/PositionManagerActorEngineRun.yaml").readAllBytes(),
+                        StandardCharsets.UTF_8));
+        PositionServerConfig settings = PositionServerConfig.from(config, "PositionManager");
+        config.requireAllClaimed();
+
+        // ------------------------------------------------------------------
         // Topics
         // ------------------------------------------------------------------
         Topic<HeartBeat> beats = new Topic<>("beats", HeartBeat.class);
@@ -158,6 +174,7 @@ public final class PositionManagerActorEngineRun {
         Topic<Quote> quotes = new Topic<>("marketdata.quotes", Quote.class);
         Topic<PositionState> states = new Topic<>("finance.states", PositionState.class);
         Topic<EventOutcome> outcomes = new Topic<>("finance.outcomes", EventOutcome.class);
+        Topic<HeartBeat> valuation = new Topic<>("finance.valuation", HeartBeat.class);
 
         // ------------------------------------------------------------------
         // Engine
@@ -172,14 +189,24 @@ public final class PositionManagerActorEngineRun {
 
         Scenario source = new Scenario("Scenario", instruments, fills, actions, quotes);
 
+        // The valuation points, as configured: emitted as heartbeats keyed SOD, IDY or EOD.
+        ValuationClockGateway clock = new ValuationClockGateway("ValuationClock", valuation,
+                ValuationSchedule.of(settings.valuation()), START, END);
+
         // The run folder does not exist until the engine initialises, so the store asks for it then.
         AtomicReference<RunRecording> recording = new AtomicReference<>();
         ManagerStore store = ManagerStore.builder("PositionManager",
-                () -> recording.get().paths().dir()).build();
+                        () -> recording.get().paths().dir())
+                .durability(settings.store().durability())
+                .checkpointEvery(settings.store().checkpointEvery())
+                .build();
         PositionManager manager = store.openManager();
         Narrating positionManager =
-                new Narrating("PositionManager", manager, states, outcomes);
-        positionManager.attachStore(store);
+                new Narrating("PositionManager", manager, states, outcomes, settings.failure());
+        positionManager.attachStore(store)
+                .valuationTopic(valuation)
+                .publishOnEveryQuote(settings.valuation().onEveryQuote())
+                .checkpointAtEod(settings.store().checkpointAtEod());
 
         Capturer subscriber = new Capturer("Subscriber");
 
@@ -187,6 +214,9 @@ public final class PositionManagerActorEngineRun {
         // Registrations
         // ------------------------------------------------------------------
         engine.registerPublisher(beater, beats, List.of("B"));
+        // After every other source: at equal times the engine dispatches in registration order, so a
+        // point is valued after whatever arrived at the same instant (D6 rule 6).
+        engine.registerPublisher(clock, valuation, ValuationClockGateway.KEYS);
 
         engine.registerActor(source,
                 Map.of(beats, List.of("B")),
@@ -201,7 +231,8 @@ public final class PositionManagerActorEngineRun {
                 Map.of(instruments, List.of(INSTRUMENT),
                        fills, List.of(ALPHA.key()),
                        actions, List.of(ALPHA.key()),
-                       quotes, List.of(INSTRUMENT)),
+                       quotes, List.of(INSTRUMENT),
+                       valuation, ValuationClockGateway.KEYS),
                 Map.of(states, List.of(ALPHA.key()),
                        outcomes, List.of("PositionManager")),
                 true, ActorFailurePolicy.ESSENTIAL);
@@ -216,6 +247,7 @@ public final class PositionManagerActorEngineRun {
         try (RunRecording run = RunRecording.start(APP, engine, START, END,
                 "engine:" + engine.name(), 1 << 16, root)) {
             recording.set(run);
+            run.attachConfig(config);                 // saved resolved, as config.yaml
 
             // Every route, so the recording holds the inputs and the published positions alike.
             // The recorder is the only subscriber *sink* on each; the manager and the subscriber
@@ -224,7 +256,8 @@ public final class PositionManagerActorEngineRun {
             run.recordRoute(engine, fills, List.of(ALPHA.key()));
             run.recordRoute(engine, actions, List.of(ALPHA.key()));
             run.recordRoute(engine, quotes, List.of(INSTRUMENT));
-            // The published states, bookings and revaluations alike: the only output, and the
+            run.recordRoute(engine, valuation, ValuationClockGateway.KEYS);
+            // The published states, bookings and valuation points alike: the only output, and the
             // only place valuation is reported.
             run.recordRoute(engine, states, List.of(ALPHA.key()));
             // The manager's own lifecycle, for the same reason the engine's is recorded: what it
@@ -232,7 +265,7 @@ public final class PositionManagerActorEngineRun {
             run.recordRoute(engine, outcomes, List.of("PositionManager"));
 
             // The run's own lifecycle, in the same stream as its data.
-            run.recordStatus(engine, beater);
+            run.recordStatus(engine, beater, clock);
 
             // Run-scoped threads, so what these log lands in this run's console.log.
             Thread engineThread = run.scoped(engine, "engine");
@@ -244,10 +277,13 @@ public final class PositionManagerActorEngineRun {
 
             banner("the run");
             Thread beaterThread = run.scoped(beater, "Beater");
+            Thread clockThread = run.scoped(clock, "ValuationClock");
             beaterThread.start();
+            clockThread.start();
 
             engineThread.join(20_000);
             beaterThread.join(5_000);
+            clockThread.join(5_000);
 
             info = engine.runInfo();
             LOG.info("mode=" + info.mode()
@@ -262,6 +298,7 @@ public final class PositionManagerActorEngineRun {
         // ------------------------------------------------------------------
         check("the engine completed", engine.status() == GatewayStatus.COMPLETE);
         report(manager, positionManager, subscriber);
+        valuationPoints(positionManager, store, subscriber, paths);
         restart(manager, store, subscriber, paths, root);
         recording(paths, subscriber);
 
@@ -511,6 +548,64 @@ public final class PositionManagerActorEngineRun {
         return java.util.HexFormat.of().formatHex(md.digest());
     }
 
+    private static boolean isValuationPoint(String positionPoint) {
+        return "SOD".equals(positionPoint) || "IDY".equals(positionPoint)
+               || "EOD".equals(positionPoint);
+    }
+
+    /**
+     * The configured valuation points: a day compressed into the window, each valuing the position
+     * at one common time at the latest mark known then.
+     */
+    private static void valuationPoints(Narrating actor, ManagerStore store, Capturer subscriber,
+                                        RunLayout.RunPaths paths) throws IOException {
+        banner("valuation points, as configured");
+        System.out.println("  point  at          units  valuation  mark   mark time");
+        for (PositionState st : subscriber.points()) {
+            System.out.printf("  %-6s %-11d %5d  %-9s  %-6s %s%n", st.positionPoint(),
+                              st.stateTime(), st.signedPosition(), st.valuationStatus(),
+                              st.markPrice() == null ? "-" : st.markPrice().toPlainString(),
+                              st.markTime() == null ? "-" : st.markTime());
+        }
+        List<PositionState> points = subscriber.points();
+        check("four points: SOD, two intraday, EOD", actor.valuationPointCount() == 4
+              && points.stream().map(PositionState::positionPoint).toList()
+                       .equals(List.of("SOD", "IDY", "IDY", "EOD")));
+        check("at the configured times",
+              points.stream().map(PositionState::stateTime).toList().equals(List.of(
+                      START + 9_000L, START + 15_000L, START + 30_000L, START + 40_000L)));
+        check("SOD: the released 17 units, and nothing quoted yet",
+              points.size() == 4 && points.get(0).signedPosition() == 17L
+              && "NO_QUOTE".equals(points.get(0).valuationStatus()));
+        check("the first intraday point: 17 units at the latest mark, 61",
+              points.size() == 4 && points.get(1).signedPosition() == 17L
+              && points.get(1).markPrice() != null
+              && points.get(1).markPrice().compareTo(new BigDecimal("61")) == 0);
+        check("the second: 39 units at the post-split mark, 31, with that mark's own time",
+              points.size() == 4 && points.get(2).signedPosition() == 39L
+              && points.get(2).markPrice() != null
+              && points.get(2).markPrice().compareTo(new BigDecimal("31")) == 0
+              && points.get(2).markTime() != null && points.get(2).markTime() < START + 30_000L);
+        check("EOD: 39 units at 31",
+              points.size() == 4 && points.get(3).signedPosition() == 39L
+              && points.get(3).markPrice() != null
+              && points.get(3).markPrice().compareTo(new BigDecimal("31")) == 0);
+        check("no state was published per quote: onEveryQuote is off",
+              subscriber.received.stream().noneMatch(st -> "ID_MARK".equals(st.positionPoint())));
+        check("the end of day wrote a checkpoint: start, EOD and shutdown",
+              store.checkpointsWritten() == 3);
+        if (paths != null) {
+            Path configFile = paths.dir().resolve(RunRecording.CONFIG_FILE);
+            String saved = Files.exists(configFile) ? Files.readString(configFile) : "";
+            System.out.println("  " + RunRecording.CONFIG_FILE + "  "
+                               + (saved.isEmpty() ? "(missing)" : saved.lines().count() + " lines"));
+            check("the run folder saved the configuration it used",
+                  saved.contains("sod: \"14:30:09Z\"") && saved.contains("intraday: \"PT15S\""));
+            check("resolved: with the defaults the file never mentioned",
+                  saved.contains("checkpointEvery: 0") && saved.contains("resumeFrom: null"));
+        }
+    }
+
     /**
      * Read the recording back and check it against what the live subscriber saw.
      *
@@ -588,8 +683,8 @@ public final class PositionManagerActorEngineRun {
         private boolean failed;
 
         Narrating(String name, PositionManager m, Topic<PositionState> states,
-                  Topic<EventOutcome> outcomes) {
-            super(name, m, states, outcomes);
+                  Topic<EventOutcome> outcomes, FailurePolicy failure) {
+            super(name, m, states, outcomes, failure);
         }
 
         @Override
@@ -634,6 +729,9 @@ public final class PositionManagerActorEngineRun {
          * the checkpoint has something to carry and the restart has something to recover.
          */
         private void refuseIfScripted(String positionPoint, long publishedAt) {
+            if (isValuationPoint(positionPoint)) {
+                return;                  // the script refuses bookings only; points go out
+            }
             if (publishedAt >= Scenario.outstandingFrom) {
                 System.out.println("    publication FAILS and is left outstanding");
                 throw new IllegalStateException("subscriber unavailable");
@@ -781,9 +879,17 @@ public final class PositionManagerActorEngineRun {
 
         Capturer(String name) { super(name); }
 
-        /** The booking points, without the revaluations a new mark publishes. */
+        /** The booking points, without revaluations and scheduled valuation points. */
         List<PositionState> bookings() {
-            return received.stream().filter(st -> !"ID_MARK".equals(st.positionPoint())).toList();
+            return received.stream()
+                    .filter(st -> !"ID_MARK".equals(st.positionPoint())
+                                  && !isValuationPoint(st.positionPoint()))
+                    .toList();
+        }
+
+        /** The scheduled valuation points, in order. */
+        List<PositionState> points() {
+            return received.stream().filter(st -> isValuationPoint(st.positionPoint())).toList();
         }
 
         @Override
