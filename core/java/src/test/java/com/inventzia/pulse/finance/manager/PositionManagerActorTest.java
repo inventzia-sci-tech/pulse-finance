@@ -372,6 +372,7 @@ class PositionManagerActorTest {
     @Test
     void aQuoteRepublishesEveryPositionInTheInstrumentAsAMarkPoint() {
         StateCapturing a = new StateCapturing(new PositionManager());
+        a.publishOnEveryQuote(true);                     // off by default (D6)
         a.onEvent(new Topic<>("instruments", Instrument.class), clInstrument());
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         a.states.clear();

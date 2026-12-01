@@ -211,6 +211,7 @@ class PublicationContractTest {
     void aFailedRevaluationIsNotRetained() {
         // The next mark supersedes it, so holding it would only replay a stale valuation.
         Publishing a = new Publishing();
+        a.publishOnEveryQuote(true);                     // off by default (D6)
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
         a.failing = true;
@@ -251,6 +252,7 @@ class PublicationContractTest {
     @Test
     void aPostSplitQuoteValuesItAgain() {
         Publishing a = new Publishing();
+        a.publishOnEveryQuote(true);                     // off by default (D6)
         a.onEvent(INSTRUMENTS, instrument(1_000L));
         a.onEvent(FILLS, fill("f1", 10, 1_100L));
         a.onEvent(ACTIONS, split("ca-1", 1_300L));

@@ -15,6 +15,7 @@ import com.inventzia.pulse.beacon.core.AbstractActor;
 import com.inventzia.pulse.beacon.core.ActorFailurePolicy;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
+import com.inventzia.pulse.data.schemas.platform.HeartBeat;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.PositionState;
@@ -309,10 +310,12 @@ public class PositionManagerActor extends AbstractActor {
             switch (r.kind()) {
                 case ACCEPTED -> {
                     marksAccepted++;
-                    // A new mark revalues every position in the instrument, so each gets a state
-                    // point explaining why: ID_MARK, the original's code for a mark-driven point.
-                    for (AccountingIdentity id : manager.identitiesHolding(q.instrumentId())) {
-                        publishState(id, PositionPoints.MARK, q.quoteTime());
+                    // The mark is updated either way. Publishing a state per holder on every quote is
+                    // optional and off by default (D6): valuation is published at scheduled points.
+                    if (publishOnEveryQuote) {
+                        for (AccountingIdentity id : manager.identitiesHolding(q.instrumentId())) {
+                            publishState(id, PositionPoints.MARK, q.quoteTime());
+                        }
                     }
                 }
                 case SUPERSEDED -> marksSuperseded++;
@@ -343,6 +346,8 @@ public class PositionManagerActor extends AbstractActor {
                 log.largeInfo(() -> name() + ": released " + outcome.appliedCount()
                         + " held event(s) after " + i.instrumentId() + " took effect");
             }
+        } else if (payload instanceof HeartBeat beat && topic.equals(valuationTopic)) {
+            valuationPoint(beat);
         } else {
             unhandled++;
             String why = "no handler for payload type " + payload.getClass().getName()
@@ -350,6 +355,82 @@ public class PositionManagerActor extends AbstractActor {
                     + "like a quiet feed, so it is reported rather than ignored.";
             log.warn(name() + ": " + why);
             report(Outcomes.UNHANDLED, why, payload);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Valuation points (D6)
+    // ------------------------------------------------------------------
+
+    private Topic<HeartBeat> valuationTopic;
+    private boolean publishOnEveryQuote;
+    private boolean checkpointAtEod = true;
+    private long valuationPoints;
+
+    /**
+     * Value every position at scheduled points: each {@link HeartBeat} on {@code topic}, keyed
+     * {@code SOD}, {@code EOD} or {@code IDY} by a {@link ValuationClockGateway}, publishes one state
+     * per position at the beat's time, valued at the latest mark known for its instrument.
+     *
+     * @return this actor
+     */
+    public PositionManagerActor valuationTopic(Topic<HeartBeat> topic) {
+        this.valuationTopic = Objects.requireNonNull(topic, "topic");
+        return this;
+    }
+
+    /**
+     * Also publish a state per holder on every accepted quote, as {@code ID_MARK}. Off by default
+     * (D6): on a live feed it floods the bus and the CSV, and scheduled points value the portfolio at
+     * one common time instead.
+     *
+     * @return this actor
+     */
+    public PositionManagerActor publishOnEveryQuote(boolean publish) {
+        this.publishOnEveryQuote = publish;
+        return this;
+    }
+
+    /**
+     * Checkpoint at every end-of-day point when a store is attached, so each day boundary is a resume
+     * point. On by default.
+     *
+     * @return this actor
+     */
+    public PositionManagerActor checkpointAtEod(boolean checkpoint) {
+        this.checkpointAtEod = checkpoint;
+        return this;
+    }
+
+    /** How many valuation points this actor has handled. */
+    public long valuationPointCount() {
+        return valuationPoints;
+    }
+
+    /**
+     * One state per position, all at the point's time, each at its instrument's latest mark.
+     *
+     * <p>Every position the manager holds, flat ones included, so an end of day reports the realized
+     * PnL of a position closed during the day; an instrument never quoted is {@code NO_QUOTE}. Like a
+     * revaluation, a failed publication is counted and not retained: the next point restates it.
+     */
+    private void valuationPoint(HeartBeat beat) {
+        ValuationSchedule.Kind kind;
+        try {
+            kind = ValuationSchedule.Kind.valueOf(beat.beatKey());
+        } catch (IllegalArgumentException notAPoint) {
+            unhandled++;
+            report(Outcomes.UNHANDLED, "a beat keyed '" + beat.beatKey() + "' on the valuation topic "
+                    + "is not a valuation point: the keys are " + ValuationClockGateway.KEYS, beat);
+            return;
+        }
+        long at = beat.beatTime();
+        for (AccountingIdentity id : List.copyOf(manager.trackers().keySet())) {
+            publishState(id, kind.name(), at);
+        }
+        valuationPoints++;
+        if (kind == ValuationSchedule.Kind.EOD && checkpointAtEod && store != null) {
+            store.checkpoint();
         }
     }
 

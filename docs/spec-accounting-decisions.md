@@ -1,6 +1,6 @@
 # Spec: accounting decisions D1–D5
 
-**Status, 2026-11-27.** D1, D2's numerical policy, D3, D4a, D4b, D4c and D4e are decided and
+**Status, 2026-12-01.** D1, D2's numerical policy, D3, D4a, D4b, D4c, D4e and D6 are decided and
 implemented; D4d (retention) is open; D5 awaits confirmation. Each section says which. Every
 recommendation was chosen to be the narrowest defensible one for a first release, and where current
 behaviour is a *placeholder* for a decision, that is said explicitly.
@@ -546,10 +546,10 @@ recovery one. Pinned by `everyInstrumentsMarkIsRecoveredWhetherCheckpointedOrOnl
 
 **Not decided here**:
 
-- **Quote durability.** `PER_EVENT` forces the journal per booking, not per quote, so a host failure
-  can lose the last accepted quotes and restore a mark older than a revaluation already published
-  from it. The books are unaffected and the next quote corrects the mark. Forcing per quote would put
-  an fsync on every quote of a live feed.
+- **Quote durability: accepted as it is (decided 2026-12-01, option a).** `PER_EVENT` forces the
+  journal per booking, not per quote, so a host failure can lose the last accepted quotes and restore
+  a mark older than a valuation already published from it. The books are unaffected and the next
+  quote corrects the mark; forcing per quote would put an fsync on every quote of a live feed.
 - **Staleness after a restart.** A restored mark still reports `AVAILABLE` with its old `markTime`;
   marking it stale needs a clock the manager deliberately lacks.
 - The checkpoint still grows over a chain, because it carries every applied id (D4d), and a live run
@@ -676,6 +676,70 @@ order, which must be detected rather than silently replayed into a different sta
 
 ---
 
+## D6. Valuation points: SOD, EOD and intraday. DECIDED 2026-12-01
+
+**Decided with the original author.**
+
+**What a valuation point is.** At a scheduled time T the manager publishes one `PositionState` for
+**every** position it holds, all with `stateTime = T` and `positionPoint` saying which point:
+
+| Point | Default | Original vocabulary |
+|---|---|---|
+| `SOD`, start of day | 10:00 UTC | `SOD` |
+| `EOD`, end of day | 22:00 UTC | `EOD` |
+| `IDY`, intraday | every hour | new: the scheduled counterpart of the per-quote `ID_MARK` |
+
+Each position is valued at the **latest mark known for its instrument at T**, carrying that mark's
+own `markTime`, so the age of each security's price is visible on the point; an instrument never
+quoted is `NO_QUOTE`. Flat positions are included, so an `EOD` reports the realized PnL of a position
+closed during the day. The points go into the states CSV like any other state, so filtering on `EOD`
+gives the original's end-of-day file.
+
+**This is a reporting policy, not a recovery one.** D4e's recoverable state is what the manager
+knew, per instrument; a valuation point is a published view of every position at one common time.
+
+**The rules:**
+
+1. **Quotes no longer publish by default.** A quote updates the mark silently; states are published
+   on bookings and at valuation points. Publishing an `ID_MARK` state per holder on every quote stays
+   available (`onEveryQuote`) and is off by default, because on a live feed it floods the bus and the
+   CSV.
+2. **IDY runs only from SOD to EOD**, on whole hours UTC, and is skipped where it coincides with SOD
+   or EOD.
+3. **Every calendar day** for now; a trading calendar (weekends, holidays) is deferred.
+4. **EOD also writes a checkpoint** when a store is attached, so each day boundary is a resume point
+   (`store.checkpointAtEod`, on by default).
+5. **No catch-up after a restart.** A point whose time passed while nothing was running is not
+   emitted late; the gap is visible as a missing point.
+6. **A quote stamped exactly at T counts.** The valuation clock is registered after the quote feeds,
+   so the engine's equal-time tie-break, registration order among equal priorities, dispatches the
+   quote first.
+
+**How it is triggered.** The manager stays clockless: a valuation clock gateway emits pulse-data's
+`HeartBeat`, keyed `SOD`, `EOD` or `IDY`, on a valuation topic the manager subscribes to. No new
+schema, the same behaviour in replay and live, and the points appear in the recording.
+
+**Where it is configured.** The `finance.position-server` section of the run configuration
+(pulse-beacon `docs/pulse-run-config.md`), bound to `PositionServerConfig`:
+
+```yaml
+components:
+  PositionManager:
+    kind: finance.position-server
+    valuation:
+      sod: "10:00Z"          # or omit the key to keep the default; null disables it
+      eod: "22:00Z"
+      intraday: PT1H         # null disables intraday points
+      onEveryQuote: false
+    failure: HALT            # HALT | CONTINUE
+    store:
+      durability: PER_EVENT  # PER_EVENT | AT_CHECKPOINT
+      checkpointEvery: 0     # bookings; 0 means start, end and EOD only
+      checkpointAtEod: true
+```
+
+---
+
 ## D5. Strategy contract
 
 **Recommendation: strategies react to published position-update events. Synchronous reads are a
@@ -710,6 +774,7 @@ rather than assumed. Plus the same test with several events at one timestamp.
 | D2 | exact addition; division at scale 12 `HALF_EVEN`; persisted 12; presentation per-currency | **Implemented**: scale-12 division and notional-based PnL; policy confirmation and persistence verification remain open |
 | D3 | the reconciliation identity: realized, unrealized change, income, withholding, fees, basis adjustment | none (implemented and enforced) |
 | D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file; one folder per run, chained by resume (D4e) | **Implemented** (D4a, D4b, D4c, D4e); retention (D4d) open, instrument versioning an accepted limitation |
+| D6 | scheduled SOD, EOD and intraday valuation points for every position; quote-driven publication off by default | implemented in the actor and a valuation clock |
 | D5 | event-driven; synchronous read is an unguaranteed convenience | awaiting confirmation; its prerequisite, essential-actor failure in pulse-beacon, is met |
 
 D2 and D4 are the two that block `PositionState`, because they decide its scales and whether it is a
