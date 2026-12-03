@@ -305,16 +305,53 @@ class RecoveryEquivalenceTest {
     }
 
     @Test
-    void aVersionTwoEntryIsCompletedBecauseItsStateWasNeverResent(@TempDir Path dir)
+    void aVersionOneOrTwoCheckpointWithPendingEntriesIsRefusedNotGuessed(@TempDir Path dir)
             throws Exception {
-        // Version 2 stored a serialised compact position per owed event and could not record a
-        // state obligation, so version 3 already read it as "the position was owed" and resent no
-        // state. With no position view left, that is a delivered event.
-        PositionManager restored = restoreLegacy(dir, 2,
-                "{ \"eventId\" : \"ev-1\", \"position\" : \"{}\" }");
+        // Those versions recorded only that the compact view was owed, never whether the state
+        // reached subscribers. Completing the event could lose a point nobody received; keeping it
+        // owed could send one twice. Neither is established by the file, so it is refused: a
+        // declared compatibility break, since no such file exists outside a test.
+        for (int version : new int[]{1, 2}) {
+            Path versionDir = Files.createDirectories(dir.resolve("v" + version));
+            assertThatThrownBy(() -> restoreLegacy(versionDir, version,
+                    "{ \"eventId\" : \"ev-1\", \"position\" : \"{}\" }"))
+                    .as("version " + version)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("version " + version)
+                    .hasMessageContaining("cannot be established")
+                    .hasMessageContaining("compatibility break");
+        }
+    }
 
-        assertThat(restored.unannouncedUpdates()).isEmpty();
-        assertThat(restored.stateOf("ev-1")).contains(EventState.PUBLISHED);
+    @Test
+    void aVersionTwoCheckpointWithoutPendingEntriesStillReads(@TempDir Path dir) throws Exception {
+        // Nothing ambiguous in it: the owed booking is an unannounced update, and stays owed.
+        Path jp = dir.resolve("v2.jsonl");
+        PositionManager m = new PositionManager();
+        m.attachJournal(new EventJournal(jp));
+        m.accept(cl(1_000L));
+        m.accept(fill(CL_ALPHA, "ev-1", "BUY", 10, "50", 1_100L));
+        Path file = dir.resolve("manager.json");
+        m.checkpoint().writeTo(file);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var root = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(file.toFile());
+        root.put("version", 2);
+        Files.writeString(file, mapper.writeValueAsString(root));
+
+        PositionManager restored = PositionManager.restore(
+                ManagerCheckpoint.readFrom(file), new EventJournal(jp));
+
+        assertThat(restored.unannouncedUpdates()).extracting(PositionUpdate::eventId)
+                .containsExactly("ev-1");
+        assertThat(restored.stateOf("ev-1")).contains(EventState.BOOKED);
+    }
+
+    @Test
+    void aVersionThreeEntryMustStateWhetherItsStateWasOwed(@TempDir Path dir) {
+        assertThatThrownBy(() -> restoreLegacy(dir, 3,
+                "{ \"eventId\" : \"ev-1\", \"owesPosition\" : true }"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("does not state owesState");
     }
 
     @Test

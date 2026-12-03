@@ -27,10 +27,11 @@ env:
   # swap the discovery mechanism out from under the acceptance tests.
   #
   # PULSE_BEACON_REF must contain the inventzia.pulse.jvm_classpath discovery mechanism,
-  # ActorFailurePolicy and RunConfig, which finance compiles against. ab5e18a introduces RunConfig;
-  # 867b438 (ActorFailurePolicy) and the discovery commit 1f942ae are ancestors of it.
+  # ActorFailurePolicy and RunConfig, which finance compiles against. 2ebceae is RunConfig with
+  # strict typing; ab5e18a (RunConfig), 867b438 (ActorFailurePolicy) and the discovery commit
+  # 1f942ae are ancestors of it.
   PULSE_DATA_REF: 5486aecb2c93dfcb630b74f9ee430b3b258ecad0
-  PULSE_BEACON_REF: ab5e18ae7f7dd50502d51fb64a09af9792183022
+  PULSE_BEACON_REF: 2ebceae5bdd57ebccfb03d0cb599004d241a4e9f
 
 jobs:
   # ---------------------------------------------------------------------------

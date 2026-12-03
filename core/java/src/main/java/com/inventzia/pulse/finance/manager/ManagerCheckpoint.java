@@ -260,7 +260,7 @@ public record ManagerCheckpoint(
                         + "about is state that would be silently dropped.");
             }
             if (version < 4 && root instanceof ObjectNode object) {
-                migratePending(object, version);
+                migratePending(object, version, path);
             }
             return mapper.treeToValue(root, ManagerCheckpoint.class);
         } catch (IOException e) {
@@ -272,9 +272,9 @@ public record ManagerCheckpoint(
      * Carry an older file's pending publications into version 4, which has no list for them.
      *
      * <p>Up to version 3 there were two published views, the compact {@code Position} and the
-     * {@code PositionState}, and the list said which of them each event still owed. Only the state
-     * exists now, and an unannounced update means "owed to it". So each entry resolves to one of
-     * two things, and neither is a guess:
+     * {@code PositionState}, and a version-3 list said which of them each event still owed. Only the
+     * state exists now, and an unannounced update means "owed to it". So a version-3 entry resolves
+     * to one of two things, and neither is a guess:
      *
      * <ul>
      *   <li><b>The state was owed.</b> Nothing to do: the event's unannounced update is already in
@@ -285,19 +285,40 @@ public record ManagerCheckpoint(
      *       {@code PUBLISHED} and its update is removed.</li>
      * </ul>
      *
-     * <p>A version-1 or version-2 entry recorded only that the position was owed, which is how
-     * version 3 already read it, so it resolves as the second case: the state was not resent before
-     * this version either.
+     * <p><b>A version-1 or version-2 entry is refused: a declared compatibility break.</b> Those
+     * versions recorded only that the compact view was owed, never whether the state reached its
+     * subscribers, so the entry cannot say whether the event is delivered. Reading it as delivered
+     * could silently lose a point a subscriber never received; reading it as owed could send one
+     * twice. Either is a guess, so the file is refused, naming the break, rather than resolved.
+     * Accepted rather than engineered around because no such file exists outside a test; a
+     * version-1 or version-2 file with no pending entries is unambiguous and still reads. A
+     * version-3 entry must state {@code owesState} explicitly, for the same reason.
+     *
+     * @throws IllegalStateException for an entry whose delivery the file cannot establish
      */
-    private static void migratePending(ObjectNode root, int version) {
+    private static void migratePending(ObjectNode root, int version, Path path) {
         JsonNode pending = root.remove("pending");
-        if (pending == null || !pending.isArray()) {
+        if (pending == null || !pending.isArray() || pending.isEmpty()) {
             return;
+        }
+        if (version < 3) {
+            throw new IllegalStateException("checkpoint " + path + " is version " + version
+                    + " and records " + pending.size() + " pending publication(s). That version "
+                    + "recorded only that the compact Position was owed, not whether the "
+                    + "PositionState reached subscribers, so whether these events are delivered "
+                    + "cannot be established. Refused rather than guessed: a declared compatibility "
+                    + "break. Restore from a version-3 or later checkpoint, or replay the journal "
+                    + "from empty.");
         }
         java.util.Set<String> delivered = new java.util.HashSet<>();
         for (JsonNode entry : pending) {
-            boolean stateOwed = version >= 3 && entry.path("owesState").asBoolean(false);
-            if (!stateOwed) {
+            JsonNode owesState = entry.get("owesState");
+            if (owesState == null || !owesState.isBoolean()) {
+                throw new IllegalStateException("checkpoint " + path + ": pending entry "
+                        + entry + " does not state owesState, so whether its state was delivered "
+                        + "cannot be established. Refused rather than guessed.");
+            }
+            if (!owesState.booleanValue()) {
                 delivered.add(entry.path("eventId").asText());
             }
         }

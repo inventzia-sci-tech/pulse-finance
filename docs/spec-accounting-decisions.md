@@ -484,7 +484,12 @@ tracker field, event state, incident and mark to running straight through.
   under `PER_EVENT` durability no booking is announced before it is covered (D4e).
 - **What is owed survives a restart.** Every booking not yet published is an unannounced update in
   the checkpoint; a restored publisher delivers them. Checkpoint **version 4**, with one published
-  view per booking; older files migrate on read.
+  view per booking; older files migrate on read where the file establishes the answer. A
+  version-3 pending entry states whether the state was owed and migrates. **A version-1 or
+  version-2 file with pending entries is refused, a declared compatibility break** (2026-12-03): those
+  versions never recorded whether the state reached subscribers, so completing the event could lose a
+  point and keeping it owed could send one twice. No such file exists outside a test. Without pending
+  entries such a file is unambiguous and still reads.
 
 ### Still open: D4d
 
