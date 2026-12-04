@@ -94,7 +94,8 @@ public record ManagerCheckpoint(
         Map<String, Mark> marks,
         Map<String, Long> valuationFloors,
         List<UnannouncedUpdate> unannounced,
-        String resumedFrom) {
+        String resumedFrom,
+        Map<String, Long> replacementSlots) {
 
     /**
      * What this code writes. A file from a future version is refused rather than misread.
@@ -102,8 +103,13 @@ public record ManagerCheckpoint(
      * <p>Version 4 dropped the separate list of pending publications, because with one published
      * view per booking everything owed is an unannounced update. See {@link #readFrom} for how an
      * older file's list is carried over.
+     *
+     * <p>Version 5 records each booked event's application order ({@code bookedSeq}) and the
+     * replacements an applied void still awaits ({@code replacementSlots}), which replay with
+     * exclusion needs (D7). A version-4 file reads unchanged; its history has no recorded order, so
+     * a void reaching into it is held rather than replayed in a guessed order.
      */
-    public static final int CURRENT_VERSION = 4;
+    public static final int CURRENT_VERSION = 5;
 
     /**
      * The oldest version this code can read.
@@ -146,7 +152,7 @@ public record ManagerCheckpoint(
     /** One ledger entry, with its payload as tagged JSON. */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record LedgerRecord(String eventId, String typeId, String sourceId, long eventTime,
-                               EventState state, String detail, String payload) {}
+                               EventState state, String detail, String payload, Long bookedSeq) {}
 
     /** One incident, under its own receipt, with its payload as tagged JSON. */
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -174,6 +180,7 @@ public record ManagerCheckpoint(
         marks = marks == null ? Map.of() : Map.copyOf(marks);
         valuationFloors = valuationFloors == null ? Map.of() : Map.copyOf(valuationFloors);
         unannounced = unannounced == null ? List.of() : List.copyOf(unannounced);
+        replacementSlots = replacementSlots == null ? Map.of() : Map.copyOf(replacementSlots);
     }
 
     /**
@@ -184,14 +191,15 @@ public record ManagerCheckpoint(
      */
     public ManagerCheckpoint withJournalPosition(long position) {
         return new ManagerCheckpoint(version, journalId, position, accounting, ledger, incidents,
-                                     instruments, marks, valuationFloors, unannounced, resumedFrom);
+                                     instruments, marks, valuationFloors, unannounced, resumedFrom,
+                                     replacementSlots);
     }
 
     /** The same capture, recording the run folder it was resumed from. */
     public ManagerCheckpoint withResumedFrom(String runFolder) {
         return new ManagerCheckpoint(version, journalId, journalPosition, accounting, ledger,
                                      incidents, instruments, marks, valuationFloors, unannounced,
-                                     runFolder);
+                                     runFolder, replacementSlots);
     }
 
     // ------------------------------------------------------------------

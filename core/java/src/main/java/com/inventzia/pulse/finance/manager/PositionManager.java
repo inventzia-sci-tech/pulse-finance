@@ -157,6 +157,13 @@ public final class PositionManager {
     private final Map<String, PositionUpdate> unannounced = new LinkedHashMap<>();
 
     /**
+     * Replacements an applied void is still waiting for, by replacement event id, with the
+     * application slot of the event they correct (D7). When one arrives it is booked into that
+     * slot, so a corrected trade takes the place in history of the trade it corrects.
+     */
+    private final Map<String, Long> replacementSlots = new LinkedHashMap<>();
+
+    /**
      * The one record of what happened to every received event: held, booked, published.
      *
      * <p>Manager-wide, and that is the point. The kernel's applied-id set lives on each tracker,
@@ -335,7 +342,7 @@ public final class PositionManager {
         for (EventLedger.Entry e : ledger.entries()) {
             ledgerRecords.add(new ManagerCheckpoint.LedgerRecord(
                     e.eventId(), e.typeId(), e.sourceId(), e.eventTime(), e.state(), e.detail(),
-                    ManagerCheckpoint.encode(e.payload())));
+                    ManagerCheckpoint.encode(e.payload()), e.bookedSeq()));
         }
 
         List<ManagerCheckpoint.IncidentRecord> incidentRecords = new java.util.ArrayList<>();
@@ -361,7 +368,7 @@ public final class PositionManager {
                                      boundary, accounting, ledgerRecords, incidentRecords,
                                      instrumentRecords, new LinkedHashMap<>(marks),
                                      new LinkedHashMap<>(valuationFloor), unannouncedRecords,
-                                     null);
+                                     null, new LinkedHashMap<>(replacementSlots));
     }
 
     /**
@@ -402,19 +409,14 @@ public final class PositionManager {
             m.trackers.put(AccountingIdentity.parse(e.getKey()),
                            PositionTracker.restore(e.getValue()));
         }
+        // Exactly as recorded, application order included. Re-booking instead would issue fresh
+        // sequence numbers in file order, inventing an order for history that never recorded one.
         for (ManagerCheckpoint.LedgerRecord r : checkpoint.ledger()) {
-            Datum payload = ManagerCheckpoint.decode(r.payload());
-            switch (r.state()) {
-                case HELD -> m.ledger.hold(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(),
-                                           r.detail(), payload);
-                case BOOKED -> m.ledger.book(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(),
-                                             payload);
-                case PUBLISHED -> {
-                    m.ledger.book(r.eventId(), r.typeId(), r.sourceId(), r.eventTime(), payload);
-                    m.ledger.markPublished(r.eventId());
-                }
-            }
+            m.ledger.restore(new EventLedger.Entry(r.eventId(), r.typeId(), r.sourceId(),
+                    r.eventTime(), r.state(), r.detail(), ManagerCheckpoint.decode(r.payload()),
+                    r.bookedSeq()));
         }
+        m.replacementSlots.putAll(checkpoint.replacementSlots());
         for (ManagerCheckpoint.IncidentRecord r : checkpoint.incidents()) {
             m.quarantine.recordIncident(r.claimedEventId(), r.typeId(), r.sourceId(),
                                         r.eventTime(), r.reason(),
@@ -614,15 +616,7 @@ public final class PositionManager {
         if (drift.isPresent()) return drift.get();
 
         PositionTracker tracker = trackerFor(identity, spec.get());
-        BigDecimal quantity = BigDecimal.valueOf(e.quantity());
-        return book(h, e, identity, PositionUpdate.TRADE, () -> {
-            var outcome = e.commission() == null
-                    ? tracker.applyTrade(side.get(), quantity, e.price(), e.eventId())
-                    : tracker.applyTrade(side.get(), quantity, e.price(), e.commission(),
-                                         e.eventId());
-            return outcome.kind()
-                    != com.inventzia.pulse.finance.position.TradeOutcome.Kind.IGNORED_DUPLICATE;
-        });
+        return book(h, e, identity, PositionUpdate.TRADE, () -> applyToTracker(tracker, e));
     }
 
     /**
@@ -668,8 +662,7 @@ public final class PositionManager {
         if (drift.isPresent()) return drift.get();
 
         PositionTracker tracker = trackerFor(identity, spec.get());
-        return book(h, c, identity, PositionUpdate.CASH_FLOW,
-                    () -> tracker.applyFeeInCurrency(c.amount(), c.currency(), c.eventId()));
+        return book(h, c, identity, PositionUpdate.CASH_FLOW, () -> applyToTracker(tracker, c));
     }
 
     /**
@@ -694,11 +687,12 @@ public final class PositionManager {
 
         if (a.supersedesEventId() != null) {
             return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
-                    "this revises event '" + a.supersedesEventId() + "', and undoing an applied "
-                    + "action needs replay with exclusion. Applying the revision without "
-                    + "excluding what it replaces would apply both. Held until corrective "
-                    + "processing exists (D4b): the journal supports replay, but nothing yet "
-                    + "marks an event void and rebuilds from the checkpoint without it.");
+                    "this revises event '" + a.supersedesEventId() + "'. Applying the revision "
+                    + "without excluding what it replaces would apply both. A revision is a void "
+                    + "plus a replacement, which replay with exclusion supports (D7): publish an "
+                    + "EventVoid for '" + a.supersedesEventId() + "' naming this action as its "
+                    + "replacement, with no supersedesEventId here. Applying a revision directly "
+                    + "is not yet supported.");
         }
         // Absent means zero. Both amount fields postdate the first version of this type, so a
         // payload written before them has neither, and zero is the true value there: the terms it
@@ -826,7 +820,7 @@ public final class PositionManager {
 
             PositionTracker cashTracker = trackerFor(cashIdentity, cashSpec.get());
             return book(h, a, cashIdentity, PositionUpdate.CORPORATE_ACTION,
-                        () -> cashTracker.applyCashDistribution(gross, withheld, a.eventId()));
+                        () -> applyToTracker(cashTracker, a));
         }
         if (a.shareAddend() != 0) {
             return hold(a, a.eventId(), CorpAction.TYPE_ID, a.sourceId(), a.eventTime(),
@@ -877,35 +871,56 @@ public final class PositionManager {
         // the pre-split price, announcing invented profit as AVAILABLE -- the very thing the
         // withdrawal exists to prevent, surviving in the one place anybody would read it.
         return book(h, a, identity, PositionUpdate.CORPORATE_ACTION, () -> {
-            if (!tracker.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId())) {
+            if (!applyToTracker(tracker, a)) {
                 return false;
             }
-            // The mark is a price per unit, and the unit just changed. Keeping it reported 200
-            // units still marked at the pre-split 10, which is invented. Nor is there an exact
-            // adjusted mark to compute: dividing the old price by the ratio presumes the market
-            // agrees, and the inverse of a 3-for-1 does not terminate. So valuation is withdrawn
-            // until a quote arrives in post-split terms, and the position reports NO_QUOTE
-            // meanwhile, which is the distinction valuationStatus exists to make.
-            marks.remove(a.instrumentId());
-            // And the floor, which outlives the mark: removing the mark alone discarded the
-            // markTime the staleness rule reads, so the pre-split quote became acceptable again.
+            // The mark is a price per unit, and the unit just changed. A mark taken at or before
+            // the split is in the old units: keeping it reported 200 units still marked at the
+            // pre-split 10, which is invented. Nor is there an exact adjusted mark to compute:
+            // dividing the old price by the ratio presumes the market agrees, and the inverse of a
+            // 3-for-1 does not terminate. So that valuation is withdrawn until a quote arrives in
+            // post-split terms, and the position reports NO_QUOTE meanwhile, which is the
+            // distinction valuationStatus exists to make. The floor outlives the mark, so a
+            // pre-split quote arriving late is still refused.
+            //
+            // A mark taken AFTER the split's effective time is already in post-split units and
+            // stays (D7): a late-arriving or replacement split must not discard a valid valuation.
             valuationFloor.merge(a.instrumentId(), a.eventTime(), Math::max);
+            Mark held = marks.get(a.instrumentId());
+            if (held != null && held.markTime() <= valuationFloor.get(a.instrumentId())) {
+                marks.remove(a.instrumentId());
+            }
             return true;
         });
     }
 
     /**
-     * Always quarantines, by design.
+     * Invalidate a booked event by replay with exclusion (D7).
      *
-     * <p>Not a limitation to be fixed here. Undoing a booked event requires marking it excluded,
-     * restoring the tracker from its checkpoint, and replaying the journal without it, because no
-     * composition of the kernel's entry points reverses a fill that later fills have built on: the
-     * allocation the voided fill performed against the exposure of the moment is not recoverable
-     * from the current state, and an opposite-side trade manufactures realized PnL instead of
-     * unwinding an allocation. Booking a void best-effort would leave books that are internally
-     * consistent and wrong, which nothing downstream detects.
+     * <p>No composition of the kernel's entry points reverses a fill that later fills have built on:
+     * the allocation it performed against the exposure of the moment is not recoverable from the
+     * current state, and an opposite-side trade manufactures realized PnL instead of unwinding one.
+     * So the position is rebuilt: a fresh tracker with the same instrument spec, re-applying every
+     * event booked against it, in the order it was applied, without the voided one. The result is
+     * the books as though that event had never been booked, which the reconciliation identity is
+     * asserted against after every step of the replay.
      *
-     * <p>So it is held and surfaced until the journal supports replay with exclusion (D4b).
+     * <p>Nothing is deleted. The voided event stays in the ledger as {@code VOIDED} with its payload,
+     * the void is booked like any event, and a replacement is an ordinary event of its own. A
+     * replacement on the same position takes the voided event's place in application order, whether
+     * it arrived before the void or arrives after it.
+     *
+     * <p>Each case below is decided explicitly:
+     * <ul>
+     *   <li>a target never received is held: a reconciliation item, since it means the original was
+     *       missed. If it arrives later it is recorded voided and never booked;</li>
+     *   <li>a target that is held, never booked, is voided without touching any position;</li>
+     *   <li>a target already voided settles the void without effect;</li>
+     *   <li>voiding a void, voiding a target of another position, and voiding history recorded
+     *       before application order was (pre-version-5 checkpoints) are held, each saying why;</li>
+     *   <li>a replay the kernel refuses (a split made fractional by the removal, say) is held and
+     *       leaves the books exactly as they were.</li>
+     * </ul>
      */
     public IngestionResult accept(EventVoid v) {
         Objects.requireNonNull(v, "eventVoid");
@@ -915,14 +930,178 @@ public final class PositionManager {
         Optional<IngestionResult> settled = preCheck(h, v);
         if (settled.isPresent()) return settled.get();
 
-        return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
-                "voids require replay with exclusion, which needs the journal (D4b). Voiding '"
-                + v.voidedEventId() + "' of type " + v.voidedTypeId()
-                + (v.replacedByEventId() == null
-                        ? " with no replacement"
-                        : " replaced by '" + v.replacedByEventId() + "'")
-                + ". Held rather than approximated: no kernel entry point reverses a fill that "
-                + "later fills have built on");
+        String target = v.voidedEventId();
+        String replacement = v.replacedByEventId();
+        if (target == null || target.isBlank()) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "names no event to void");
+        }
+        if (target.equals(v.eventId()) || target.equals(replacement)) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "voids '" + target + "' with itself as the void or the replacement");
+        }
+        Optional<EventLedger.Entry> found = ledger.entry(target);
+        if (found.isEmpty()) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "voids '" + target + "', which was never received. A reconciliation item: "
+                    + "it is strong evidence that the original was missed. Held; if '" + target
+                    + "' arrives it is recorded voided and never booked");
+        }
+        EventLedger.Entry t = found.get();
+        if (t.payload() instanceof EventVoid) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "voids '" + target + "', which is itself a void. Voiding a void is not "
+                    + "supported (D7): reinstate the original as a new event instead");
+        }
+        if (!isBookable(t.payload())) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "voids '" + target + "', a " + t.typeId() + ", which is not a booking");
+        }
+        AccountingIdentity identity = identityOfPayload(t.payload());
+        if (!identity.equals(identityOf(v.strategyId(), v.portfolioId(), v.instrumentId()))) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "the void is for " + identityOf(v.strategyId(), v.portfolioId(),
+                    v.instrumentId()).key() + " but '" + target + "' was booked against "
+                    + identity.key() + ". Only the publisher can say which is right");
+        }
+        switch (t.state()) {
+            case VOIDED:
+                return settleWithoutEffect(v, "'" + target + "' is already voided");
+            case HELD:
+                ledger.markVoided(target);
+                return settleWithoutEffect(v, "'" + target + "' was held and never booked, so it "
+                        + "is recorded voided and no position moves");
+            default:
+                break;
+        }
+        if (t.bookedSeq() == null || historyHasNoOrder(identity)) {
+            return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                    "the history of " + identity.key() + " was restored from a checkpoint older "
+                    + "than version 5, which did not record the order events were applied in. "
+                    + "Replaying it in a guessed order could misallocate realized PnL, so the void "
+                    + "is held (D7)");
+        }
+
+        // Where the replacement goes: into the voided event's slot if it is booked on this
+        // position; awaited if it has not arrived; otherwise an ordinary event where it stands.
+        long slot = t.bookedSeq();
+        Map<String, Long> reorders = new LinkedHashMap<>();
+        boolean awaitReplacement = false;
+        if (replacement != null && !replacement.isBlank()) {
+            Optional<EventLedger.Entry> r = ledger.entry(replacement);
+            if (r.isPresent() && r.get().state() == EventState.VOIDED) {
+                return hold(v, v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(),
+                        "names '" + replacement + "' as the replacement, which is itself voided");
+            }
+            if (r.isPresent() && ledger.isInBooks(replacement)
+                    && identityOfPayload(r.get().payload()).equals(identity)) {
+                reorders.put(replacement, slot);
+            } else if (r.isEmpty() || r.get().state() == EventState.HELD) {
+                awaitReplacement = true;
+            }
+        }
+
+        String point = PositionUpdate.correctionOf(pointOf(t.payload()));
+        boolean awaiting = awaitReplacement;
+        return book(h, v, identity, point, () -> {
+            PositionTracker rebuilt = rebuild(identity, java.util.Set.of(target), reorders);
+            // Committed only once the replay has succeeded, so a refusal leaves the books as they
+            // were and the void held.
+            ledger.markVoided(target);
+            reorders.forEach(ledger::reorder);
+            if (awaiting) {
+                replacementSlots.put(replacement, slot);
+            }
+            unannounced.remove(target);              // a voided event's point is never announced
+            trackers.put(identity, rebuilt);
+            recomputeValuation(identity.instrumentId());
+            return true;
+        });
+    }
+
+    /** Book a void that moves no position, and settle it: there is nothing to announce. */
+    private IngestionResult settleWithoutEffect(EventVoid v, String detail) {
+        ledger.book(v.eventId(), EventVoid.TYPE_ID, v.sourceId(), v.eventTime(), v);
+        ledger.markPublished(v.eventId());
+        return IngestionResult.voided(detail);
+    }
+
+    /** Whether a position's booked history includes events whose application order is unknown. */
+    private boolean historyHasNoOrder(AccountingIdentity identity) {
+        for (EventLedger.Entry e : ledger.entries()) {
+            if (ledger.isInBooks(e.eventId()) && isBookable(e.payload())
+                    && identityOfPayload(e.payload()).equals(identity) && e.bookedSeq() == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A position as though {@code excluded} had never been booked: a fresh tracker with the same
+     * spec, re-applying every event in its books in application order, with {@code reorders}
+     * moving events to other slots. Built aside; the caller swaps it in.
+     *
+     * @throws IllegalArgumentException if the kernel refuses an event in the new order
+     */
+    private PositionTracker rebuild(AccountingIdentity identity, java.util.Set<String> excluded,
+                                    Map<String, Long> reorders) {
+        PositionTracker current = trackers.get(identity);
+        if (current == null) {
+            throw new IllegalStateException("no tracker to rebuild for " + identity.key());
+        }
+        List<EventLedger.Entry> history = new java.util.ArrayList<>();
+        for (EventLedger.Entry e : ledger.entries()) {
+            if (ledger.isInBooks(e.eventId()) && !excluded.contains(e.eventId())
+                    && isBookable(e.payload()) && identityOfPayload(e.payload()).equals(identity)) {
+                history.add(e);
+            }
+        }
+        history.sort(java.util.Comparator.comparingLong(
+                e -> reorders.getOrDefault(e.eventId(), e.bookedSeq())));
+        PositionTracker rebuilt = PositionTracker.startingFlat(current.instrument());
+        for (EventLedger.Entry e : history) {
+            applyToTracker(rebuilt, e.payload());
+        }
+        return rebuilt;
+    }
+
+    /**
+     * After a rebuild, the valuation floor is what the splits still in the books say, and a mark
+     * taken at or before it is in the old units and is withdrawn (D7).
+     *
+     * <p>The quotes reflect the market, not the books: a mark after a voided split that never
+     * happened is in the market's real units and stays; a replacement split effective later than the
+     * mark makes the mark pre-split, and it goes.
+     */
+    private void recomputeValuation(String instrumentId) {
+        Long floor = null;
+        for (EventLedger.Entry e : ledger.entries()) {
+            if (ledger.isInBooks(e.eventId()) && e.payload() instanceof CorpAction a
+                    && a.instrumentId().equals(instrumentId)
+                    && a.sharePreUnit() != a.shareAftUnit()) {
+                floor = floor == null ? a.eventTime() : Math.max(floor, a.eventTime());
+            }
+        }
+        if (floor == null) {
+            valuationFloor.remove(instrumentId);
+            return;
+        }
+        valuationFloor.put(instrumentId, floor);
+        Mark mark = marks.get(instrumentId);
+        if (mark != null && mark.markTime() <= floor) {
+            marks.remove(instrumentId);
+        }
+    }
+
+    /** A held void waiting for this event to arrive, if any. */
+    private Optional<EventLedger.Entry> heldVoidFor(String eventId) {
+        for (EventLedger.Entry e : ledger.inState(EventState.HELD)) {
+            if (e.payload() instanceof EventVoid v && eventId.equals(v.voidedEventId())) {
+                return Optional.of(e);
+            }
+        }
+        return Optional.empty();
     }
 
     // ------------------------------------------------------------------
@@ -1127,6 +1306,18 @@ public final class PositionManager {
         if (ledger.isBooked(h.eventId())) {
             return Optional.of(IngestionResult.duplicate(h.eventId()));
         }
+        if (!(payload instanceof EventVoid)) {
+            Optional<EventLedger.Entry> awaiting = heldVoidFor(h.eventId());
+            if (awaiting.isPresent()) {
+                // The void came first (D7). This event is recorded voided and never booked, and the
+                // void it was waiting on is settled now that its target exists.
+                ledger.voidOnArrival(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
+                reoffer(awaiting.get().payload());
+                return Optional.of(IngestionResult.voided("'" + h.eventId() + "' arrived after the "
+                        + "void '" + awaiting.get().eventId() + "' cancelling it, so it is recorded "
+                        + "voided and never booked"));
+            }
+        }
 
         // Last, and after recording: the routing key must agree with the identity fields beside
         // it. Recorded first so that a corrected resend of a malformed event is seen as what it
@@ -1207,13 +1398,50 @@ public final class PositionManager {
         // One transition, so held-and-booked cannot both be true: the ledger is the only place
         // either is recorded, and it refuses to move backwards.
         ledger.book(h.eventId(), h.typeId(), h.sourceId(), h.eventTime(), payload);
+        String point = positionPoint;
+        Long slot = replacementSlots.remove(h.eventId());
+        if (slot != null && isBookable(payload)) {
+            point = intoSlot(h.eventId(), payload, identity, slot, positionPoint);
+        }
         // Captured here, at the application boundary, because this is the only moment the
         // intermediate state exists. Reading the tracker later gives whatever it has become.
         PositionUpdate update = new PositionUpdate(
-                h.eventId(), identity, h.eventTime(), positionPoint,
+                h.eventId(), identity, h.eventTime(), point,
                 trackers.get(identity).snapshot(), marks.get(identity.instrumentId()));
         unannounced.put(h.eventId(), update);
         return IngestionResult.applied(update);
+    }
+
+    /**
+     * Move a replacement that arrived after its void into the slot of the event it corrects, and
+     * rebuild its position (D7). It was booked where it arrived; this replays it in place.
+     *
+     * <p>Only on the same position: a slot is a place in one position's history. A replacement on
+     * another position, or one the kernel refuses in the earlier slot, stays where it arrived.
+     *
+     * @return the point to publish: a correction when it moved into the slot
+     */
+    private String intoSlot(String eventId, Datum payload, AccountingIdentity identity, long slot,
+                            String positionPoint) {
+        EventLedger.Entry corrected = null;
+        for (EventLedger.Entry e : ledger.entries()) {
+            if (e.state() == EventState.VOIDED && e.bookedSeq() != null && e.bookedSeq() == slot) {
+                corrected = e;
+            }
+        }
+        if (corrected == null || !identityOfPayload(corrected.payload()).equals(identity)) {
+            return positionPoint;
+        }
+        PositionTracker rebuilt;
+        try {
+            rebuilt = rebuild(identity, java.util.Set.of(), Map.of(eventId, slot));
+        } catch (IllegalArgumentException refused) {
+            return positionPoint;
+        }
+        ledger.reorder(eventId, slot);
+        trackers.put(identity, rebuilt);
+        recomputeValuation(identity.instrumentId());
+        return PositionUpdate.correctionOf(pointOf(corrected.payload()));
     }
 
     /**
@@ -1243,6 +1471,67 @@ public final class PositionManager {
                     + "position's tracker"));
         }
         return Optional.empty();
+    }
+
+    /**
+     * Apply one validated event to a tracker: the single kernel step, shared by live booking and by
+     * replay with exclusion, so a rebuild applies every event exactly as it was applied the first
+     * time (D7).
+     *
+     * @return whether the kernel applied it, false meaning that tracker had it already
+     * @throws IllegalArgumentException if the kernel refuses it
+     */
+    private static boolean applyToTracker(PositionTracker t, Datum payload) {
+        if (payload instanceof Execution e) {
+            Side side = parseSide(e.side()).orElseThrow(() ->
+                    new IllegalArgumentException("side '" + e.side() + "' is not BUY or SELL"));
+            BigDecimal quantity = BigDecimal.valueOf(e.quantity());
+            var outcome = e.commission() == null
+                    ? t.applyTrade(side, quantity, e.price(), e.eventId())
+                    : t.applyTrade(side, quantity, e.price(), e.commission(), e.eventId());
+            return outcome.kind()
+                    != com.inventzia.pulse.finance.position.TradeOutcome.Kind.IGNORED_DUPLICATE;
+        }
+        if (payload instanceof Cost c) {
+            return t.applyFeeInCurrency(c.amount(), c.currency(), c.eventId());
+        }
+        if (payload instanceof CorpAction a) {
+            if (a.sharePreUnit() != a.shareAftUnit()) {
+                return t.applySplit(a.sharePreUnit(), a.shareAftUnit(), a.eventId());
+            }
+            BigDecimal gross = a.grossIncomeAmount() == null ? BigDecimal.ZERO : a.grossIncomeAmount();
+            BigDecimal withheld = a.withholdingAmount() == null
+                    ? BigDecimal.ZERO : a.withholdingAmount();
+            return t.applyCashDistribution(gross, withheld, a.eventId());
+        }
+        throw new IllegalArgumentException("no kernel step for " + payload.getClass().getName());
+    }
+
+    /** Whether this payload is applied to a tracker: a fill, a charge or a corporate action. */
+    private static boolean isBookable(Datum payload) {
+        return payload instanceof Execution || payload instanceof Cost
+               || payload instanceof CorpAction;
+    }
+
+    /** The position a bookable event is applied to. */
+    private static AccountingIdentity identityOfPayload(Datum payload) {
+        if (payload instanceof Execution e) {
+            return identityOf(e.strategyId(), e.portfolioId(), e.instrumentId());
+        }
+        if (payload instanceof Cost c) {
+            return identityOf(c.strategyId(), c.portfolioId(), c.instrumentId());
+        }
+        if (payload instanceof CorpAction a) {
+            return identityOf(a.strategyId(), a.portfolioId(), a.instrumentId());
+        }
+        throw new IllegalArgumentException("not a bookable event: " + payload.getClass().getName());
+    }
+
+    /** The point a bookable event publishes when it is booked. */
+    private static String pointOf(Datum payload) {
+        if (payload instanceof Execution) return PositionUpdate.TRADE;
+        if (payload instanceof Cost) return PositionUpdate.CASH_FLOW;
+        return PositionUpdate.CORPORATE_ACTION;
     }
 
     private static AccountingIdentity identityOf(String strategyId, String portfolioId,

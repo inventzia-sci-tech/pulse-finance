@@ -1,6 +1,6 @@
 # Spec: accounting decisions D1–D5
 
-**Status, 2026-12-01.** D1, D2's numerical policy, D3, D4a, D4b, D4c, D4e and D6 are decided and
+**Status, 2026-12-04.** D1, D2's numerical policy, D3, D4a, D4b, D4c, D4e, D6 and D7 are decided and
 implemented; D4d (retention) is open; D5 awaits confirmation. Each section says which. Every
 recommendation was chosen to be the narrowest defensible one for a first release, and where current
 behaviour is a *placeholder* for a decision, that is said explicitly.
@@ -745,6 +745,67 @@ components:
 
 ---
 
+## D7. Corrections: voids and replacements by replay with exclusion. DECIDED 2026-12-04
+
+**Decided with the original author.**
+
+**The mechanism.** A void for a booked event of position X marks it `VOIDED` and rebuilds X: a
+fresh tracker with the same instrument spec, re-applying every event booked against X in the order
+it was applied, without the voided one. Nothing is reversed by an opposite trade, so realized PnL,
+cash, income, withholding and fees come out exactly as if the voided event had never been booked;
+the reconciliation identity is asserted at every step of the replay. The rebuild is built aside and
+swapped in only on success: a replay the kernel refuses (a reverse split made fractional by the
+removal, say) holds the void and leaves the books untouched.
+
+**The ledger is the replay source, not the journal.** Since D4e a run's journal holds only that
+run's inputs, so it cannot reach a fill booked in an earlier run; the ledger carries every booked
+event with its payload across the whole chain of runs. Replay needs the order events were
+**applied**, which arrival order is not (a held fill is applied later), so each booked entry carries
+a `bookedSeq`, persisted from checkpoint **version 5**.
+
+**Retained, never deleted.** The original stays in the ledger as `VOIDED` with its payload; the void
+is booked like any event; the replacement is an ordinary event with its own id. All three are in
+the journal and the checkpoint. A redelivered original or void is a duplicate.
+
+**The decisions:**
+
+1. **A replacement takes the voided event's place** in application order, on the same position:
+   a corrected fill is the same trade at the same moment, so later sells realize against the cost
+   basis as it truly was. It may arrive before the void (moved into place when the void is applied)
+   or after it (the slot is kept, across restarts, until it arrives). A replacement on another
+   position is an ordinary event where it stands: a slot is a place in one position's history.
+2. **A correction publishes `COR-` and the corrected event's point**: `COR-TRD` for a trade,
+   `COR-CASHFLOW` for a charge, `COR-CACT` for a corporate action, both for the void's state and for
+   a replacement moved into a slot.
+3. **History restored from a checkpoint older than version 5 has no recorded order**, so a void
+   reaching into it is held, naming the reason, rather than replayed in a guessed order.
+4. **Splits: the valuation floor follows the splits still in the books, and a mark is kept only if
+   it was taken after the floor.** The quotes reflect the market, not the books: after voiding a
+   split that never happened, a later mark is in the market's real units and stays; a replacement
+   split effective after the mark makes it pre-split, and it goes. The same rule applies when a
+   split is booked, so a late-arriving split no longer discards a valuation taken after it. A mark
+   withdrawn earlier is not brought back: only the latest is kept, and the position reports
+   `NO_QUOTE` until the next quote.
+5. **A void arriving before its target** is held as a reconciliation item; when the target arrives
+   it is recorded `VOIDED` and never booked. A void for an event that was held, never booked,
+   voids it without moving any position.
+6. **Refused as unsupported, each held with its reason**: voiding a void, voiding a replacement whose
+   void has not been applied, voiding reference data or quotes, and a void whose position disagrees
+   with its target's.
+
+**What pins it.** `CorrectionTest` compares every correction with a reference manager that never saw
+the voided event, or saw the corrected one in its place from the start, over the whole tracker
+snapshot: a bust after later fills built on it, a price correction (and that the slot matters), a
+replacement before and after its void, charges, distributions, splits that never happened and
+replacements effective later and earlier, held and missing targets, duplicates, refusals, a refused
+replay, pre-version-5 history, and restarts: a void in a journal tail, a void in a later run of a
+fill from an earlier one, and a replacement awaited across a restart.
+
+**Not decided here.** A corporate action carrying `supersedesEventId` is the same act as a void
+with a replacement and is still held; applying it through this mechanism is the natural next step.
+
+---
+
 ## D5. Strategy contract
 
 **Recommendation: strategies react to published position-update events. Synchronous reads are a
@@ -780,6 +841,7 @@ rather than assumed. Plus the same test with several events at one timestamp.
 | D3 | the reconciliation identity: realized, unrealized change, income, withholding, fees, basis adjustment | none (implemented and enforced) |
 | D4 | triple identity; a mandatory id on every mutating input, one shared set; the last applied journal position as the boundary; the checkpoint a file; one folder per run, chained by resume (D4e) | **Implemented** (D4a, D4b, D4c, D4e); retention (D4d) open, instrument versioning an accepted limitation |
 | D6 | scheduled SOD, EOD and intraday valuation points for every position; quote-driven publication off by default | implemented in the actor and a valuation clock |
+| D7 | corrections by replay with exclusion; replacement in place; originals retained as `VOIDED`; `COR-` points | implemented (`accept(EventVoid)`, ledger `bookedSeq`, checkpoint v5) |
 | D5 | event-driven; synchronous read is an unguaranteed convenience | awaiting confirmation; its prerequisite, essential-actor failure in pulse-beacon, is met |
 
 D2 and D4 are the two that block `PositionState`, because they decide its scales and whether it is a

@@ -58,6 +58,16 @@ public record PositionUpdate(String eventId, AccountingIdentity identity, long e
     /** A corporate action moved the position without any trade. The original's code for one. */
     public static final String CORPORATE_ACTION = "CACT";
 
+    /**
+     * The code a correction publishes: {@code COR-} and the corrected event's own point (D7), so a
+     * corrected trade is {@code COR-TRD}, a corrected charge {@code COR-CASHFLOW}, a corrected
+     * corporate action {@code COR-CACT}.
+     */
+    public static String correctionOf(String positionPoint) {
+        Objects.requireNonNull(positionPoint, "positionPoint");
+        return "COR-" + (TRADE.equals(positionPoint) ? "TRD" : positionPoint);
+    }
+
     public PositionUpdate {
         Objects.requireNonNull(eventId, "eventId");
         Objects.requireNonNull(identity, "identity");

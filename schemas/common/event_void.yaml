@@ -34,14 +34,14 @@ description: >
   "optional" mean two different things at once, absent because unchanged or absent because this is
   an outright bust.
 
-  WHAT THIS DATUM DOES NOT DO, AND MUST NOT BE TAKEN TO DO. It is not applicable by the accounting
-  kernel as it stands, and shipping it must not imply otherwise. No composition of the existing
-  entry points reverses a fill that later fills have built on: the allocation the voided fill
-  performed against the exposure of the moment is not recoverable from the current state, and an
-  opposite-side trade manufactures new realized PnL instead of unwinding an allocation. The
-  mechanism is to mark the event excluded, restore the tracker from its checkpoint, and replay the
-  journal without it. Until that exists, an arriving void is rejected into the durable quarantine
-  and surfaced for reconciliation, never applied best-effort.
+  HOW IT IS APPLIED: REPLAY WITH EXCLUSION (D7), NEVER AN OPPOSITE TRADE. No composition of the
+  kernel's entry points reverses a fill that later fills have built on: the allocation the voided
+  fill performed against the exposure of the moment is not recoverable from the current state, and
+  an opposite-side trade manufactures new realized PnL instead of unwinding an allocation. So the
+  position is rebuilt: every event booked against it is re-applied in its original application
+  order, without the voided one, and a replacement on the same position takes the voided event's
+  place in that order. The voided event is retained as VOIDED, never deleted, and the corrected
+  state is published as a COR- point (COR-TRD, COR-CASHFLOW, COR-CACT).
 
   A VOID FOR AN EVENT WE NEVER BOOKED IS A RECONCILIATION ITEM, NOT AN ERROR. Nothing is excluded,
   so it is arithmetically harmless; but it is strong evidence that the original event was missed,

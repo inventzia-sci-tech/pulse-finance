@@ -158,7 +158,7 @@ class PositionManagerActorTest {
     }
 
     @Test
-    void aVoidIsReportedAndNeverPublishesAPosition() {
+    void aVoidPublishesTheCorrectedPositionAsACorrectionPoint() {
         Capturing a = readyActor();
         a.onEvent(new Topic<>("fills", Execution.class), fill("ev-1", "BUY", 10, "50"));
         a.published.clear();
@@ -167,9 +167,11 @@ class PositionManagerActorTest {
                                     "ibkr", "ev-1", Execution.TYPE_ID, null, null, "busted");
         a.onEvent(new Topic<>("voids", EventVoid.class), v);
 
-        assertThat(a.quarantinedCount()).isOne();
-        assertThat(a.published).isEmpty();
-        assertThat(a.manager().quarantine().isHeld("void-1")).isTrue();
+        assertThat(a.published).singleElement().satisfies(st -> {
+            assertThat(st.positionPoint()).isEqualTo("COR-TRD");
+            assertThat(st.signedPosition()).isZero();
+        });
+        assertThat(a.manager().quarantine().isHeld("void-1")).isFalse();
     }
 
     @Test

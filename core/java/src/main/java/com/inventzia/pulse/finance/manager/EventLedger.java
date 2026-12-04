@@ -64,9 +64,12 @@ public final class EventLedger {
      * @param state     where it has got to
      * @param detail    why it is held, when it is; empty otherwise
      * @param payload   the event itself, so a retry or a comparison needs nothing else
+     * @param bookedSeq the order it was applied in, across every position: the order a rebuild
+     *                  replays (D7). Null if it was never booked, and for history recorded before
+     *                  version-5 checkpoints, whose order is not known
      */
     public record Entry(String eventId, String typeId, String sourceId, long eventTime,
-                        EventState state, String detail, Datum payload) {
+                        EventState state, String detail, Datum payload, Long bookedSeq) {
         public Entry {
             Objects.requireNonNull(eventId, "eventId");
             Objects.requireNonNull(typeId, "typeId");
@@ -78,6 +81,9 @@ public final class EventLedger {
 
     // Insertion-ordered, so a listing reads in arrival order, which is also retry order.
     private final Map<String, Entry> byEventId = new LinkedHashMap<>();
+
+    /** The last booking sequence issued. Application order, which arrival order is not. */
+    private long lastSeq;
 
     /**
      * Record an event as held, or update why an already-held one still is.
@@ -99,7 +105,7 @@ public final class EventLedger {
             return false;        // already held; the first reason is the original diagnosis
         }
         byEventId.put(eventId, new Entry(eventId, typeId, sourceId, eventTime, EventState.HELD,
-                                         reason, payload));
+                                         reason, payload, null));
         return true;
     }
 
@@ -116,8 +122,65 @@ public final class EventLedger {
             throw new IllegalStateException(
                     "event '" + eventId + "' is already PUBLISHED and cannot be booked again");
         }
+        if (existing != null && existing.state() == EventState.VOIDED) {
+            throw new IllegalStateException(
+                    "event '" + eventId + "' is VOIDED and cannot be booked: a voided event stays "
+                    + "excluded, and a redelivery of it is a duplicate");
+        }
+        Long seq = existing != null && existing.bookedSeq() != null ? existing.bookedSeq() : ++lastSeq;
         byEventId.put(eventId, new Entry(eventId, typeId, sourceId, eventTime, EventState.BOOKED,
-                                         "", payload));
+                                         "", payload, seq));
+    }
+
+    /**
+     * Record that an event is voided (D7), keeping it and its payload.
+     *
+     * <p>From {@code BOOKED} or {@code PUBLISHED}, once replay has excluded it; from {@code HELD},
+     * when the event was never booked. An event never received is recorded voided on arrival with
+     * {@link #voidOnArrival}.
+     *
+     * @return {@code false} if it was already voided
+     */
+    public boolean markVoided(String eventId) {
+        Entry e = byEventId.get(Objects.requireNonNull(eventId, "eventId"));
+        if (e == null) {
+            throw new IllegalStateException("cannot void event '" + eventId + "': never received");
+        }
+        if (e.state() == EventState.VOIDED) {
+            return false;
+        }
+        byEventId.put(eventId, new Entry(e.eventId(), e.typeId(), e.sourceId(), e.eventTime(),
+                                         EventState.VOIDED, "", e.payload(), e.bookedSeq()));
+        return true;
+    }
+
+    /** Record an event that arrives after the void cancelling it: voided, never booked. */
+    public void voidOnArrival(String eventId, String typeId, String sourceId, long eventTime,
+                              Datum payload) {
+        byEventId.put(Objects.requireNonNull(eventId, "eventId"),
+                      new Entry(eventId, typeId, sourceId, eventTime, EventState.VOIDED,
+                                "voided before it arrived", payload, null));
+    }
+
+    /**
+     * Move a booked event to another position in application order: a replacement taking the slot
+     * of the event it corrects (D7).
+     */
+    public void reorder(String eventId, long seq) {
+        Entry e = byEventId.get(Objects.requireNonNull(eventId, "eventId"));
+        if (e == null || e.bookedSeq() == null) {
+            throw new IllegalStateException("cannot reorder event '" + eventId + "': not booked");
+        }
+        byEventId.put(eventId, new Entry(e.eventId(), e.typeId(), e.sourceId(), e.eventTime(),
+                                         e.state(), e.detail(), e.payload(), seq));
+    }
+
+    /** Restore an entry exactly as a checkpoint recorded it. */
+    public void restore(Entry entry) {
+        byEventId.put(entry.eventId(), entry);
+        if (entry.bookedSeq() != null) {
+            lastSeq = Math.max(lastSeq, entry.bookedSeq());
+        }
     }
 
     /**
@@ -139,12 +202,13 @@ public final class EventLedger {
                     "cannot publish event '" + eventId + "': it is HELD, so nothing was booked "
                     + "and there is no position point to announce");
         }
-        if (existing.state() == EventState.PUBLISHED) {
-            return false;
+        if (existing.state() == EventState.PUBLISHED || existing.state() == EventState.VOIDED) {
+            return false;        // a voided event's point is never announced
         }
         byEventId.put(eventId, new Entry(existing.eventId(), existing.typeId(),
                                          existing.sourceId(), existing.eventTime(),
-                                         EventState.PUBLISHED, "", existing.payload()));
+                                         EventState.PUBLISHED, "", existing.payload(),
+                                         existing.bookedSeq()));
         return true;
     }
 
@@ -163,9 +227,18 @@ public final class EventLedger {
         return entry(eventId).map(Entry::payload);
     }
 
-    /** Whether this event was booked, announced or not. */
+    /**
+     * Whether this event is settled: booked, announced, or voided. A redelivery of any of them is a
+     * duplicate; only a held event can still be applied.
+     */
     public boolean isBooked(String eventId) {
         return stateOf(eventId).filter(s -> s != EventState.HELD).isPresent();
+    }
+
+    /** Whether this event is currently applied to the books: booked or announced, not voided. */
+    public boolean isInBooks(String eventId) {
+        return stateOf(eventId)
+                .filter(s -> s == EventState.BOOKED || s == EventState.PUBLISHED).isPresent();
     }
 
     /** Whether this event is waiting on something. */

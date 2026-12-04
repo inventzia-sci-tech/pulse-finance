@@ -110,6 +110,7 @@ public class PositionManagerActor extends AbstractActor {
     private long duplicates;
     private long quarantined;
     private long unhandled;
+    private long voided;
 
     /** An actor that books events and publishes nothing. */
     public PositionManagerActor(String name, PositionManager manager) {
@@ -304,7 +305,8 @@ public class PositionManagerActor extends AbstractActor {
         } else if (payload instanceof CorpAction a) {
             record(publishIfApplied(a.eventId(), manager.accept(a)), topic, payload);
         } else if (payload instanceof EventVoid v) {
-            record(manager.accept(v), topic, payload);
+            // A void that moved a position publishes the corrected state, as a COR- point (D7).
+            record(publishIfApplied(v.eventId(), manager.accept(v)), topic, payload);
         } else if (payload instanceof Quote q) {
             MarkResult r = manager.accept(q);
             switch (r.kind()) {
@@ -538,6 +540,9 @@ public class PositionManagerActor extends AbstractActor {
      * @return whether the event is now published
      */
     private boolean publishUpdate(PositionUpdate u) {
+        if (manager.stateOf(u.eventId()).filter(st -> st == EventState.VOIDED).isPresent()) {
+            return true;         // voided since it was booked: its point is never announced (D7)
+        }
         if (stateTopic != null && !attemptState(stateOf(u))) {
             unpublished.add(u);
             String why = "booked but failed to publish " + u.identity().key() + " at "
@@ -696,6 +701,9 @@ public class PositionManagerActor extends AbstractActor {
         unpublished.clear();
         int published = 0;
         for (PositionUpdate u : pending) {
+            if (manager.stateOf(u.eventId()).filter(st -> st == EventState.VOIDED).isPresent()) {
+                continue;        // voided since it failed: dropped, not repaired (D7)
+            }
             if (publishUpdate(u)) {
                 published++;
                 reportAbout(Outcomes.PUBLICATION_REPAIRED,
@@ -735,6 +743,12 @@ public class PositionManagerActor extends AbstractActor {
                         + r.detail());
                 report(Outcomes.QUARANTINED, r.detail(), payload);
                 onNotApplied(r, payload);
+            }
+            case VOIDED -> {
+                // Settled by a void without moving a position: nothing to publish, so reported.
+                voided++;
+                log.info(name() + ": " + r.detail());
+                report(Outcomes.VOIDED, r.detail(), payload);
             }
         }
     }
@@ -830,6 +844,11 @@ public class PositionManagerActor extends AbstractActor {
         public static final String UNHANDLED = "UNHANDLED";
         /** The actor failed internally and, under HALT, has stopped booking. */
         public static final String ACTOR_FAILED = "ACTOR_FAILED";
+        /**
+         * A void settled without moving a position: its target was never booked, or the target
+         * arrived after the void and was recorded voided (D7).
+         */
+        public static final String VOIDED = "VOIDED";
         /** An event arrived after the actor had halted, and was not booked. */
         public static final String REFUSED_WHILE_HALTED = "REFUSED_WHILE_HALTED";
 
@@ -956,6 +975,7 @@ public class PositionManagerActor extends AbstractActor {
     public long appliedCount()     { return applied; }
     public long duplicateCount()   { return duplicates; }
     public long quarantinedCount() { return quarantined; }
+    public long voidedCount()      { return voided; }
     public long unhandledCount()   { return unhandled; }
 
     /** The manager this actor delegates to, for inspection after a run. */

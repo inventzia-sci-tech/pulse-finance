@@ -49,6 +49,17 @@ public enum EventState {
      */
     BOOKED,
 
-    /** Applied and announced to subscribers. The terminal state. */
-    PUBLISHED
+    /** Applied and announced to subscribers. */
+    PUBLISHED,
+
+    /**
+     * Invalidated by an {@code EventVoid}: the books are as though it had never been applied (D7).
+     *
+     * <p>Terminal, and retained rather than removed: the original and its payload stay in the
+     * ledger, journal and checkpoint, so the correction is auditable and a redelivery of the original
+     * is recognised as a duplicate instead of being booked again. Reached from {@link #BOOKED} or
+     * {@link #PUBLISHED} by replay with exclusion, or from {@link #HELD} or arrival when the void
+     * came first, in which case the event was never booked at all.
+     */
+    VOIDED
 }

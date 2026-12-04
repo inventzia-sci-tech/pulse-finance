@@ -315,30 +315,33 @@ class PositionManagerTest {
     // ------------------------------------------------------------------
 
     @Test
-    void aVoidIsAlwaysHeldAndSaysWhy() {
+    void aVoidReplaysThePositionWithoutTheEventAndKeepsIt() {
+        // D7. The fill is not reversed by an opposite trade: the position is rebuilt without it,
+        // and the original stays in the ledger, voided, with its payload.
         PositionManager m = managerWithCl();
         m.accept(fill("ev-1", "BUY", 10, "50"));
-        BigDecimal positionBefore = m.trackerFor(CL_ALPHA).orElseThrow().signedPosition();
 
         EventVoid v = new EventVoid(CL_ALPHA.key(), 1_300L, "void-1", "CL", "alpha", "book1",
                                     "ibkr", "ev-1", Execution.TYPE_ID, "venue-ev-1", null,
                                     "busted by exchange");
         IngestionResult r = m.accept(v);
 
-        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
-        assertThat(r.detail()).contains("replay with exclusion").contains("ev-1");
-        assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition())
-                .as("the voided fill is still booked; nothing was approximated")
-                .isEqualByComparingTo(positionBefore);
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.APPLIED);
+        assertThat(r.update().positionPoint()).isEqualTo("COR-TRD");
+        assertThat(m.trackerFor(CL_ALPHA).orElseThrow().signedPosition()).isZero();
+        assertThat(m.stateOf("ev-1")).contains(EventState.VOIDED);
+        assertThat(m.ledger().payloadOf("ev-1")).as("retained, not deleted").isPresent();
     }
 
     @Test
-    void aCorrectionsVoidNamesItsReplacement() {
+    void aVoidForAnEventNeverReceivedIsHeldAsAReconciliationItem() {
         PositionManager m = managerWithCl();
         EventVoid correction = new EventVoid(CL_ALPHA.key(), 1_300L, "void-2", "CL", "alpha",
                                              "book1", "ibkr", "ev-1", Execution.TYPE_ID, null,
                                              "ev-1-fixed", null);
-        assertThat(m.accept(correction).detail()).contains("replaced by 'ev-1-fixed'");
+        IngestionResult r = m.accept(correction);
+        assertThat(r.kind()).isEqualTo(IngestionResult.Kind.QUARANTINED);
+        assertThat(r.detail()).contains("never received").contains("reconciliation");
     }
 
     // ------------------------------------------------------------------

@@ -47,7 +47,13 @@ public record IngestionResult(Kind kind, String detail, PositionUpdate update) {
          * not a defect, and the manager's contract is that a real event is never discarded for
          * being inconvenient. See {@link Quarantine}.
          */
-        QUARANTINED
+        QUARANTINED,
+        /**
+         * Settled by a void without moving any position (D7): a void whose target was never booked,
+         * or a target arriving after the void that cancels it, recorded {@code VOIDED} and never
+         * booked. Nothing to announce, so no update.
+         */
+        VOIDED
     }
 
     public IngestionResult {
@@ -69,6 +75,10 @@ public record IngestionResult(Kind kind, String detail, PositionUpdate update) {
     static IngestionResult duplicate(String eventId) {
         return new IngestionResult(Kind.IGNORED_DUPLICATE,
                                    "event id already applied: " + eventId, null);
+    }
+
+    static IngestionResult voided(String detail) {
+        return new IngestionResult(Kind.VOIDED, detail, null);
     }
 
     static IngestionResult quarantined(String reason) {
