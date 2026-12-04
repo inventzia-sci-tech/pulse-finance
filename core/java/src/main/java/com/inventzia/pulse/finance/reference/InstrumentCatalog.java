@@ -154,10 +154,20 @@ public final class InstrumentCatalog {
      * @throws IllegalArgumentException from {@code InstrumentSpec} if the values are not a valid
      *         spec, with the instrument named
      */
-    public static InstrumentSpec toSpec(Instrument instrument) {
+    /**
+     * What one unit of price is worth per contract, in the instrument's currency:
+     * {@code contractMultiplier x priceUnitFactor}. 1000 for CL, 150 for OJ quoted in cents, 0.01
+     * for a stock quoted in pence. The multiplier the accounting kernel applies.
+     */
+    public static java.math.BigDecimal pointValue(Instrument instrument) {
+        Objects.requireNonNull(instrument, "instrument");
+        return instrument.contractMultiplier().multiply(instrument.priceUnitFactor());
+    }
+
+        public static InstrumentSpec toSpec(Instrument instrument) {
         Objects.requireNonNull(instrument, "instrument");
         try {
-            return new InstrumentSpec(instrument.instrumentId(), instrument.multiplier(),
+            return new InstrumentSpec(instrument.instrumentId(), pointValue(instrument),
                                       instrument.currency(), instrument.quantityScale());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(

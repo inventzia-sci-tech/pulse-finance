@@ -17,6 +17,7 @@ import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.position.Side;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -43,7 +44,7 @@ class CorporateActionTest {
             new AccountingIdentity("alpha", "book1", "ACME");
 
     private static Instrument acme() {
-        return new Instrument("ACME", 1_000L, "EQTY", "USD", BigDecimal.ONE, 0,
+        return TestInstruments.of("ACME", 1_000L, "STK", "USD", BigDecimal.ONE, 0,
                               2, "NYSE", null, null, null, "Acme Corp");
     }
 

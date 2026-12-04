@@ -17,6 +17,7 @@ import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -52,7 +53,7 @@ class RecoveryEquivalenceTest {
             new AccountingIdentity("beta", "book1", "CL");
 
     private static Instrument cl(long asOf) {
-        return new Instrument("CL", asOf, "FUT", "USD", new BigDecimal("1000"), 0,
+        return TestInstruments.of("CL", asOf, "FUT", "USD", new BigDecimal("1000"), 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI");
     }
 

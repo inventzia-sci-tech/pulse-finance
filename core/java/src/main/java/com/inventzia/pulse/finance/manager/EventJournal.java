@@ -258,7 +258,7 @@ public final class EventJournal implements AutoCloseable {
                 continue;                                  // already folded into the checkpoint
             }
             try {
-                events.add(codec.fromTaggedJson(line));
+                events.add(codec.fromTaggedJson(com.inventzia.pulse.finance.reference.InstrumentMigration.upgradeTagged(line)));
             } catch (RuntimeException malformed) {
                 // An interrupted final record was already cut away when the journal was opened,
                 // so anything that fails here is a complete record that will not decode.
@@ -295,7 +295,7 @@ public final class EventJournal implements AutoCloseable {
         for (int i = 1; i < lines.length; i++) {      // 0 is the header
             if (lines[i].isBlank()) continue;
             try {
-                codec.fromTaggedJson(lines[i]);
+                codec.fromTaggedJson(com.inventzia.pulse.finance.reference.InstrumentMigration.upgradeTagged(lines[i]));
             } catch (RuntimeException corrupt) {
                 throw new IllegalStateException(
                         "journal " + path + " holds a complete but undecodable record at line "

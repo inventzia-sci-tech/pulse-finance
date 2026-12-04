@@ -360,7 +360,8 @@ public record ManagerCheckpoint(
     }
 
     static Datum decode(String taggedJson) {
-        return DatumCodec.instance().fromTaggedJson(taggedJson);
+        return DatumCodec.instance().fromTaggedJson(
+                com.inventzia.pulse.finance.reference.InstrumentMigration.upgradeTagged(taggedJson));
     }
 
     static List<Datum> decodeAll(List<String> taggedJson) {

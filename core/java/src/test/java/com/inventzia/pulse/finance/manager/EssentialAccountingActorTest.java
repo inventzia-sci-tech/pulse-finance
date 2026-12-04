@@ -28,6 +28,7 @@ import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 import org.junit.jupiter.api.Test;
 
@@ -185,7 +186,7 @@ class EssentialAccountingActorTest {
             long t = payload.getDatumTime();
             switch (++beatsSeen) {
                 case 1 -> {
-                    publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+                    publish(INSTRUMENTS, TestInstruments.of("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
                                                         2, "NYMEX", null, "Energy", "Crude", "WTI"));
                     publish(FILLS, fill("f1", 10L, "USD", t));
                 }

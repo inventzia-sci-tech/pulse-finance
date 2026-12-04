@@ -14,6 +14,7 @@ package com.inventzia.pulse.finance.manager;
 import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.reference.InstrumentCatalog;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -37,7 +38,7 @@ class PositionManagerIdentityTest {
             new AccountingIdentity("alpha", "book1", "CL");
 
     private static Instrument cl(long asOfTime, String multiplier) {
-        return new Instrument("CL", asOfTime, "FUT", "USD", new BigDecimal(multiplier), 0,
+        return TestInstruments.of("CL", asOfTime, "FUT", "USD", new BigDecimal(multiplier), 0,
                               2, "NYMEX", null, null, null, null);
     }
 
@@ -78,7 +79,7 @@ class PositionManagerIdentityTest {
         m.accept(cl(1L, "1"));
         m.accept(fill("f1", 1, "10"));
 
-        Instrument inEur = new Instrument("CL", 2L, "FUT", "EUR", BigDecimal.ONE, 0,
+        Instrument inEur = TestInstruments.of("CL", 2L, "FUT", "EUR", BigDecimal.ONE, 0,
                                           2, "NYMEX", null, null, null, null);
         assertThatThrownBy(() -> m.accept(inEur)).isInstanceOf(IllegalStateException.class);
         assertThat(m.catalog().specFor("CL").orElseThrow().currency()).isEqualTo("USD");
@@ -92,7 +93,7 @@ class PositionManagerIdentityTest {
         m.accept(cl(1L, "1"));
         m.accept(fill("f1", 1, "10"));
 
-        Instrument renamed = new Instrument("CL", 2L, "FUT", "USD", BigDecimal.ONE, 0,
+        Instrument renamed = TestInstruments.of("CL", 2L, "FUT", "USD", BigDecimal.ONE, 0,
                                             4, "CME", "alt-id", "Energy", "Crude", "renamed");
         assertThat(m.accept(renamed).effective()).isTrue();
         assertThat(m.catalog().asOfTimeFor("CL")).contains(2L);

@@ -37,6 +37,7 @@ import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import java.io.IOException;
@@ -766,7 +767,7 @@ public final class PositionManagerActorEngineRun {
             }
             if (payload instanceof Instrument i) {
                 return i.instrumentId() + " settles in " + i.currency()
-                       + ", multiplier " + i.multiplier().toPlainString();
+                       + ", point value " + com.inventzia.pulse.finance.reference.InstrumentCatalog.pointValue(i).toPlainString();
             }
             return String.valueOf(payload);
         }
@@ -848,7 +849,7 @@ public final class PositionManagerActorEngineRun {
         }
 
         private static Instrument instrument(long t) {
-            return new Instrument(INSTRUMENT, t, "FUT", "USD", BigDecimal.ONE, 0,
+            return TestInstruments.of(INSTRUMENT, t, "FUT", "USD", BigDecimal.ONE, 0,
                                   2, "NYMEX", null, "Energy", "Crude", "WTI");
         }
 

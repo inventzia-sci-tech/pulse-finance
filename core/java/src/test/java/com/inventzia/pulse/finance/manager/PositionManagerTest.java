@@ -16,6 +16,7 @@ import com.inventzia.pulse.finance.position.PositionTracker;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -40,7 +41,7 @@ class PositionManagerTest {
             new AccountingIdentity("alpha", "book1", "CL");
 
     private static Instrument clInstrument() {
-        return new Instrument("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
+        return TestInstruments.of("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI Crude Futures");
     }
 
@@ -180,7 +181,7 @@ class PositionManagerTest {
         // case-insensitive, so GBp would have matched a GBP instrument and the fill would have
         // been booked at a hundredth of its value. A mixed-case code matches nothing.
         PositionManager m = new PositionManager();
-        m.accept(new Instrument("VOD", 1_000L, "STK", "GBP", BigDecimal.ONE, 0,
+        m.accept(TestInstruments.of("VOD", 1_000L, "STK", "GBP", BigDecimal.ONE, 0,
                                 2, "LSE", null, "Telecom", "Telecom", "Vodafone"));
         Execution pence = new Execution(
                 new AccountingIdentity("alpha", "book1", "VOD").key(), 1_100L, "ev-gbx", "VOD",
@@ -354,7 +355,7 @@ class PositionManagerTest {
         // reference data being wrong would make every position in that instrument wrong, so it
         // must not be absorbed quietly.
         PositionManager m = new PositionManager();
-        Instrument bad = new Instrument("CL", 1L, "FUT", "USD", BigDecimal.ZERO, 0,
+        Instrument bad = TestInstruments.of("CL", 1L, "FUT", "USD", BigDecimal.ZERO, 0,
                                         null, null, null, null, null, null);
 
         assertThatThrownBy(() -> m.accept(bad))

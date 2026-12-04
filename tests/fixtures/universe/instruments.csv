@@ -1,0 +1,14 @@
+instrumentId,asOfTime,instrumentType,description,exchangeId,currency,contractMultiplier,priceUnitFactor,tickSize,priceScale,quantityScale,roundLot,oddLotAllowed,mainFactor,subFactor,region,rootSymbol,underlyingId,baseAsset,contractMonth,lastTradeDate,firstNoticeDate,settlementType,strike,optionRight,exerciseStyle,maturityDate,couponRate,couponFrequency,faceValue,dayCountConvention
+AAPL,2024-01-02T00:00:00Z,STK,Apple Inc,NASDAQ,USD,1,1,0.01,2,0,1,true,Technology,Hardware,US,,,,,,,,,,,,,,,
+4043,2024-01-02T00:00:00Z,STK,TOKUYAMA CORP.,TSEJ,JPY,1,1,1,0,0,100,false,Materials,Chemicals,JP,,,,,,,,,,,,,,,
+VOD,2024-01-02T00:00:00Z,STK,Vodafone Group (quoted in pence),LSE,GBP,1,0.01,0.02,2,0,1,true,Communication,Telecom,EU,,,,,,,,,,,,,,,
+SPY,2024-01-02T00:00:00Z,ETF,SPDR S&P 500 ETF Trust,ARCA,USD,1,1,0.01,2,0,1,true,Index,Broad,US,,,,,,,,,,,,,,,
+N225,2024-01-02T00:00:00Z,IND,Nikkei 225 Index,OSE.JPN,JPY,1,1,0.01,2,0,,,Index,Broad,JP,,,,,,,,,,,,,,,
+CL_202409,2024-01-02T00:00:00Z,FUT,Light Sweet Crude Oil Sep 2024,NYMEX,USD,1000,1,0.01,2,0,1,false,Energy,Crude,US,CL,,,202409,2024-08-20,2024-08-21,PHYSICAL,,,,,,,,
+OJ_202407,2024-01-02T00:00:00Z,FUT,Orange Juice Jul 2024 (quoted in cents per pound),NYBOT,USD,15000,0.01,0.05,2,0,1,false,Softs,Juice,US,OJ,,,202407,2024-07-10,2024-07-01,PHYSICAL,,,,,,,,
+NKD_202409,2024-01-02T00:00:00Z,FUT,Nikkei 225 Dollar Sep 2024,CME,USD,5,1,5,0,0,1,false,Index,Broad,JP,NKD,N225,,202409,2024-09-12,,CASH,,,,,,,,
+AAPL_20240920_C_200,2024-01-02T00:00:00Z,OPT,AAPL Sep 20 2024 200 Call (option on a stock),CBOE,USD,100,1,0.01,2,0,1,false,Technology,Hardware,US,AAPL,AAPL,,,2024-09-20,,PHYSICAL,200,C,AMERICAN,,,,,
+LO_20240815_C_80,2024-01-02T00:00:00Z,OPT,Crude Oil Sep 2024 80 Call (option on a future),NYMEX,USD,1000,1,0.01,2,0,1,false,Energy,Crude,US,LO,CL_202409,,202409,2024-08-15,,PHYSICAL,80,C,AMERICAN,,,,,
+UST_20340515_4.375,2024-05-15T00:00:00Z,BOND,US Treasury 4.375% 15-May-2034,OTC,USD,1,10,0.0078125,7,0,1,false,Government,Treasury,US,,,,,,,,,,,2034-05-15,0.04375,2,1000,ACT/ACT
+EURUSD,2024-01-02T00:00:00Z,CASH,Euro / US Dollar,IDEALPRO,USD,1,1,0.00005,5,0,1,true,FX,Majors,EU,,,EUR,,,,,,,,,,,,
+BTCUSD,2024-01-02T00:00:00Z,CRYPTO,Bitcoin / US Dollar,PAXOS,USD,1,1,0.01,2,8,,true,Crypto,Coins,GLOBAL,,,BTC,,,,,,,,,,,,

@@ -19,6 +19,7 @@ import com.inventzia.pulse.finance.schemas.common.EventOutcome;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -450,7 +451,7 @@ class PublicationContractTest {
     }
 
     private static Instrument instrument(long at) {
-        return new Instrument("CL", at, "FUT", "USD", BigDecimal.ONE, 0,
+        return TestInstruments.of("CL", at, "FUT", "USD", BigDecimal.ONE, 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI");
     }
 

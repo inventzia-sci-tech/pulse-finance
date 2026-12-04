@@ -15,6 +15,7 @@ import com.inventzia.pulse.finance.position.AccountingIdentity;
 import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -38,7 +39,7 @@ class ValuationTest {
             new AccountingIdentity("alpha", "book1", "CL");
 
     private static Instrument cl() {
-        return new Instrument("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
+        return TestInstruments.of("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI");
     }
 

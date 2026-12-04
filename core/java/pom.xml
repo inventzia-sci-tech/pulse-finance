@@ -145,7 +145,7 @@
             <testResource>
                 <directory>${project.basedir}/../../tests/fixtures</directory>
                 <targetPath>fixtures</targetPath>
-                <includes><include>*.json</include></includes>
+                <includes><include>*.json</include><include>universe/*.csv</include></includes>
             </testResource>
         </testResources>
 

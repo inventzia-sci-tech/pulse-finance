@@ -20,6 +20,7 @@ import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.common.EventVoid;
 import com.inventzia.pulse.finance.schemas.orderflow.Cost;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -63,7 +64,7 @@ class PositionManagerActorTest {
     }
 
     private static Instrument clInstrument() {
-        return new Instrument("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
+        return TestInstruments.of("CL", 1_000L, "FUT", "USD", new BigDecimal("1000"), 0,
                               2, "NYMEX", null, "Energy", "Crude", "WTI Crude Futures");
     }
 

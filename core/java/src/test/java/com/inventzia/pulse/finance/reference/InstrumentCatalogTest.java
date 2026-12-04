@@ -14,6 +14,7 @@ package com.inventzia.pulse.finance.reference;
 import com.inventzia.pulse.data.datum.DatumCodec;
 import com.inventzia.pulse.data.datum.DatumTypeRegistry;
 import com.inventzia.pulse.finance.position.InstrumentSpec;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 
 import org.junit.jupiter.api.Test;
@@ -34,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class InstrumentCatalogTest {
 
     private static Instrument cl(long asOfTime, String multiplier) {
-        return new Instrument("CL", asOfTime, "FUT", "USD", new BigDecimal(multiplier), 0,
+        return TestInstruments.of("CL", asOfTime, "FUT", "USD", new BigDecimal(multiplier), 0,
                               2, "NYMEX", "CL1 Comdty", "Energy", "Crude", "WTI Crude Futures");
     }
 
@@ -138,13 +139,13 @@ class InstrumentCatalogTest {
                 .hasMessageContaining("multiplier must be strictly positive");
 
         assertThatThrownBy(() -> catalog.accept(
-                new Instrument("CL", 1L, "FUT", "DOLLARS", BigDecimal.ONE, 0,
+                TestInstruments.of("CL", 1L, "FUT", "DOLLARS", BigDecimal.ONE, 0,
                                null, null, null, null, null, null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("ISO 4217");
 
         assertThatThrownBy(() -> catalog.accept(
-                new Instrument("CL", 1L, "FUT", "USD", BigDecimal.ONE, 2,
+                TestInstruments.of("CL", 1L, "FUT", "USD", BigDecimal.ONE, 2,
                                null, null, null, null, null, null)))
                 .as("a fractional quantity scale exceeds what PositionState.signedPosition can carry")
                 .isInstanceOf(IllegalArgumentException.class)
@@ -165,7 +166,7 @@ class InstrumentCatalogTest {
         DatumCodec codec = DatumCodec.instance();
         Instrument original = cl(1_000L, "1000.5");
         Instrument back = (Instrument) codec.fromTaggedJson(codec.toTaggedJson(original));
-        assertThat(back.multiplier()).isEqualByComparingTo(new BigDecimal("1000.5"));
+        assertThat(back.contractMultiplier()).isEqualByComparingTo(new BigDecimal("1000.5"));
         assertThat(back).isEqualTo(original);
     }
 }

@@ -25,6 +25,7 @@ import com.inventzia.pulse.finance.schemas.PositionState;
 import com.inventzia.pulse.finance.schemas.marketdata.Quote;
 import com.inventzia.pulse.finance.schemas.orderflow.CorpAction;
 import com.inventzia.pulse.finance.schemas.orderflow.Execution;
+import com.inventzia.pulse.finance.reference.TestInstruments;
 import com.inventzia.pulse.finance.schemas.reference.Instrument;
 import com.inventzia.pulse.finance.position.PositionSnapshot;
 import com.inventzia.pulse.finance.position.PositionTracker;
@@ -188,7 +189,7 @@ class PositionManagerActorEngineTest {
             publish(FILLS, new Execution(ALPHA.key(), t, "ev-late", "CL", "alpha", "book1",
                                          "ibkr", "BUY", 10L, new BigDecimal("50"), "USD", "v-late",
                                          null, null, null, null, null, null, null, null, null));
-            publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", new BigDecimal("1000"), 0,
+            publish(INSTRUMENTS, TestInstruments.of("CL", t, "FUT", "USD", new BigDecimal("1000"), 0,
                                                 2, "NYMEX", null, "Energy", "Crude", "WTI"));
         }
     }
@@ -200,7 +201,7 @@ class PositionManagerActorEngineTest {
         @Override
         public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
             long t = payload.getDatumTime();
-            publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", new BigDecimal("1000"), 0,
+            publish(INSTRUMENTS, TestInstruments.of("CL", t, "FUT", "USD", new BigDecimal("1000"), 0,
                                                 2, "NYMEX", null, "Energy", "Crude", "WTI"));
             publish(FILLS, fill(ALPHA, "ev-alpha", 10L, t));
             publish(FILLS, fill(BETA, "ev-beta", 4L, t));
@@ -423,7 +424,7 @@ class PositionManagerActorEngineTest {
         PositionManager first = new PositionManager();
         first.attachJournal(new EventJournal(dir.resolve("j.jsonl")));
         Refusing actor = new Refusing("positions", first);
-        actor.onEvent(INSTRUMENTS, new Instrument("CL", 1_000L, "FUT", "USD", BigDecimal.ONE, 0,
+        actor.onEvent(INSTRUMENTS, TestInstruments.of("CL", 1_000L, "FUT", "USD", BigDecimal.ONE, 0,
                                                   2, "NYMEX", null, "Energy", "Crude", "WTI"));
         actor.onEvent(FILLS, oneFill());
 
@@ -503,7 +504,7 @@ class PositionManagerActorEngineTest {
                                              "v-held", null, null, null, null, null, null, null,
                                              null, null));
             } else if (step == 2) {
-                publish(INSTRUMENTS, new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+                publish(INSTRUMENTS, TestInstruments.of("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
                                                     2, "NYMEX", null, "Energy", "Crude", "WTI"));
             }
         }
@@ -601,7 +602,7 @@ class PositionManagerActorEngineTest {
         }
 
         private static Instrument instrument(long t) {
-            return new Instrument("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
+            return TestInstruments.of("CL", t, "FUT", "USD", BigDecimal.ONE, 0,
                                   2, "NYMEX", null, "Energy", "Crude", "WTI");
         }
 
