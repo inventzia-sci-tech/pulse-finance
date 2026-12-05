@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Inventzia-Commercial
+# Copyright (c) 2013-2026 Magrino Bini, Paola Apruzzese, Inventzia Science and Technology Ltd.
+#
+# This file is part of pulse-finance.
+#
+# pulse-finance is dual-licensed:
+#   - Under the GNU Affero General Public License v3.0 or later (see LICENSE-AGPL-3.0).
+#   - Under a commercial license (see LICENSE-COMMERCIAL.txt).
+#     Contact operations@inventzia.com.
+
+
+$schema: "http://json-schema.org/draft-07/schema#"
+$id: "com.inventzia.pulse.finance.schemas.reference.UniverseMember"
+title: UniverseMember
+description: >
+  One instrument's membership of one universe snapshot: AAPL is in SP500 as of 2023-11-01. See
+  Universe, which announces the snapshot and how many of these complete it.
+
+  The original's index constituent files had exactly this shape, one row per (index, instrument)
+  for a dated file; this is that row with the date carried as asOfTime.
+type: object
+x-version: 1
+
+properties:
+
+  memberKey:
+    type: string
+    description: >
+      The routing key: universeId and instrumentId joined by "|", SP500|AAPL. Redundant with the
+      fields below by construction, as identifierKey is, and checked against them.
+    x-datum-key: true
+
+  asOfTime:
+    type: integer
+    format: int64
+    description: >
+      The snapshot this membership belongs to: equal to its Universe record's asOfTime.
+    x-datum-time: true
+
+  universeId:
+    type: string
+    description: >
+      The universe.
+
+  instrumentId:
+    type: string
+    description: >
+      The member. Must be an instrument in the master.
+
+required:
+  - memberKey
+  - asOfTime
+  - universeId
+  - instrumentId
+
+additionalProperties: false

@@ -11,6 +11,10 @@ represented, not as market data to trade on.
 - `identifiers.csv`: schema B, `InstrumentIdentifier`, in wide form. One row per instrument, one
   column per scheme (the original's "pseudonym"); each non-empty cell becomes one record. Within a
   column a value names exactly one instrument.
+- `universes.csv`: schema C, `Universe` and `UniverseMember`, in long form like the original's
+  index constituent files. One row per (universe, snapshot, instrument); each snapshot is complete,
+  so `US_EQTY` at 2024-06-03 without SPY means SPY has left, and `TRADED` at 2024-05-15 adds the
+  Treasury on its issue date. Index sets are small true subsets of the real indexes.
 
 **Which values are real.** The ISIN, CUSIP and SEDOL codes have valid check digits, verified
 independently of the loader, and are believed to be the instruments' real codes. The IB contract ids
