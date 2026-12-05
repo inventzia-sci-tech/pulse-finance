@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Inventzia-Commercial
+# Copyright (c) 2013-2026 Magrino Bini, Paola Apruzzese, Inventzia Science and Technology Ltd.
+#
+# This file is part of pulse-finance.
+#
+# pulse-finance is dual-licensed:
+#   - Under the GNU Affero General Public License v3.0 or later (see LICENSE-AGPL-3.0).
+#   - Under a commercial license (see LICENSE-COMMERCIAL.txt).
+#     Contact operations@inventzia.com.
+
+
+$schema: "http://json-schema.org/draft-07/schema#"
+$id: "com.inventzia.pulse.finance.schemas.reference.InstrumentIdentifier"
+title: InstrumentIdentifier
+description: >
+  One name an instrument goes by somewhere else: its value in one identifier scheme. CL_202409 is
+  CLU4 at the exchange, a contract id at Interactive Brokers, CLU24 at Kibot and "CLU4 Comdty" at
+  Bloomberg; each of those is one record.
+
+  The original's pseudonym map, flattened. The Java Instrument carried identifierTypeToIdentifier,
+  a map from a free-text identifier type (a "pseudonym") to a value, and Universe built one
+  bijective map per pseudonym so a component could translate in both directions: an inbound
+  broker id to the instrument, and the instrument to the id an order is sent under
+  (pseudonymToSendInstrumentId). A datum cannot hold a map, since the generators have no nested
+  objects, so each entry is its own record and a consumer rebuilds the per-scheme map from them.
+  The scheme is the pseudonym.
+
+  UNIQUE IN BOTH DIRECTIONS, as the original's maps were meant to be. Within a scheme an
+  instrument has one value and a value names one instrument; the original checked the wrong map
+  and let duplicates through. This is why a symbol shared by several contracts is not an
+  identifier: Interactive Brokers' symbol CL names every CL month, and IB tells them apart by
+  symbol, expiry and exchange together. Its contract id and local symbol (CLU4) are unique and
+  belong here; the root mapping, our CL to the broker's CL, belongs to a broker mapping. A roll
+  symbol such as Yahoo's CL=F names whichever month is front, which is a roll rule, not an
+  instrument.
+
+  Supplied by a universe's identifiers.csv in wide form, one row per instrument and one column per
+  scheme, which the loader turns into one record per non-empty cell. Which scheme an adapter sends
+  or receives under is its own configuration, and it checks at startup that every instrument it
+  will handle has a value. Retiring an identifier within a run is deferred: a later record replaces
+  a value, it cannot remove one.
+
+  Reference data, like Instrument: no accounting block, no event id, looked up rather than booked.
+type: object
+x-version: 1
+
+properties:
+
+  identifierKey:
+    type: string
+    description: >
+      The routing key: instrumentId and scheme joined by "|", CL_202409|IB_CONID. Redundant with
+      the two fields below by construction, as accountingKey is, so that a later record for the
+      same instrument and scheme replaces the earlier one under keyed routing while the components
+      stay readable. Checked against them on load.
+    x-datum-key: true
+
+  asOfTime:
+    type: integer
+    format: int64
+    description: >
+      When this identifier became effective, in epoch milliseconds, as Instrument.asOfTime.
+    x-datum-time: true
+
+  instrumentId:
+    type: string
+    description: >
+      The instrument this names. Must be an instrument in the same universe.
+
+  scheme:
+    type: string
+    description: >
+      Where this name is used: the original's pseudonym. Upper case letters, digits and
+      underscores, starting with a letter. An open set, so a new broker or vendor needs no wire
+      change. The recommended vocabulary: EXCHANGE (the listing exchange's own symbol), IB_CONID,
+      IB_LOCAL_SYMBOL, KIBOT, YAHOO, ISIN, CUSIP, SEDOL, FIGI, RIC, BBG_TICKER. ISIN, CUSIP, SEDOL,
+      FIGI and IB_CONID have their formats checked on load.
+
+  value:
+    type: string
+    description: >
+      The identifier itself, as text, so a numeric code keeps its leading zeros. Unique within its
+      scheme across the universe.
+
+required:
+  - identifierKey
+  - asOfTime
+  - instrumentId
+  - scheme
+  - value
+
+additionalProperties: false
