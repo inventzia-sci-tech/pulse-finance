@@ -15,6 +15,9 @@ represented, not as market data to trade on.
   index constituent files. One row per (universe, snapshot, instrument); each snapshot is complete,
   so `US_EQTY` at 2024-06-03 without SPY means SPY has left, and `TRADED` at 2024-05-15 adds the
   Treasury on its issue date. Index sets are small true subsets of the real indexes.
+- `restrictions.csv`: schema D, `TradingRestriction`. One row per restriction that is not the
+  default, plus the rows that lift one. Includes the overlap case: 4043 halted firm-wide while the
+  EGERIA strategy is liquidating it, so it must be closed but may not trade until the halt lifts.
 
 **Which values are real.** The ISIN, CUSIP and SEDOL codes have valid check digits, verified
 independently of the loader, and are believed to be the instruments' real codes. The IB contract ids
