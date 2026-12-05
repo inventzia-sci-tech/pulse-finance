@@ -18,6 +18,11 @@ represented, not as market data to trade on.
 - `restrictions.csv`: schema D, `TradingRestriction`. One row per restriction that is not the
   default, plus the rows that lift one. Includes the overlap case: 4043 halted firm-wide while the
   EGERIA strategy is liquidating it, so it must be closed but may not trade until the halt lifts.
+- `broker_mappings.csv`: schema E, `BrokerMapping`, for IB. Sparse rows at two levels: ROOT
+  rows say once what every contract of a family shares (CL on NYMEX), INSTRUMENT rows what is
+  particular (a contract's cutoff dates, a stock's routing). The Treasury has no IB mapping, so a
+  completeness check has a gap to find; the CL root changes data stream on 2024-06-03. Cutoff dates
+  are illustrative, placed before each contract's last trade date as IB's would be.
 
 **Which values are real.** The ISIN, CUSIP and SEDOL codes have valid check digits, verified
 independently of the loader, and are believed to be the instruments' real codes. The IB contract ids
