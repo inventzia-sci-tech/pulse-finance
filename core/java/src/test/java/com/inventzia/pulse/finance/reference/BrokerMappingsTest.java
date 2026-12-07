@@ -156,7 +156,7 @@ class BrokerMappingsTest {
 
     private static BrokerMapping record(String broker, String level, String subject, long at, String symbol,
                                         String exchange, String data, String tradingClass) {
-        return new BrokerMapping(BrokerMappings.key(broker, level, subject), at, broker, level, subject,
+        return new BrokerMapping(BrokerMappings.key(broker, level, subject), at, at, broker, level, subject,
                                  symbol, exchange, data, tradingClass, null, null);
     }
 
@@ -165,7 +165,7 @@ class BrokerMappingsTest {
         BrokerMappings book = new BrokerMappings(master());
         assertThatThrownBy(() -> book.accept(record("IB", "ROOT", "CL", 1L, null, null, null, null)))
                 .hasMessageContaining("the record sets no field, so it maps nothing");
-        assertThatThrownBy(() -> book.accept(new BrokerMapping("IB|ROOT|OJ", 1L, "IB", "ROOT", "CL", null,
+        assertThatThrownBy(() -> book.accept(new BrokerMapping("IB|ROOT|OJ", 1L, 1L, "IB", "ROOT", "CL", null,
                                                                "NYMEX", null, null, null, null)))
                 .hasMessageContaining("mappingKey 'IB|ROOT|OJ' does not match its fields, which give 'IB|ROOT|CL'");
         assertThatThrownBy(() -> book.accept(record("ib", "LEVEL", "CL", 1L, null, "NYMEX", null, null)))

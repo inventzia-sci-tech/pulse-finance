@@ -38,7 +38,7 @@ class InstrumentMigrationTest {
     @Test
     void withoutTheUpgradeAVersionOnePayloadWouldNotDecode() {
         assertThatThrownBy(() -> DatumCodec.instance().fromTaggedJson(V1_CL))
-                .hasStackTraceContaining("contractMultiplier");
+                .as("it lacks the fields version 2 requires").isInstanceOf(RuntimeException.class);
     }
 
     @Test
@@ -47,6 +47,7 @@ class InstrumentMigrationTest {
                 .fromTaggedJson(InstrumentMigration.upgradeTagged(V1_CL));
         assertThat(i.contractMultiplier()).isEqualTo(new java.math.BigDecimal("1000.50"));
         assertThat(i.priceUnitFactor()).isEqualByComparingTo("1");
+        assertThat(i.publicationTime()).as("its routing time was its asOfTime").isEqualTo(1000L);
         assertThat(InstrumentCatalog.pointValue(i)).isEqualByComparingTo("1000.5");
         assertThat(i.exchangeId()).isEqualTo("NYMEX");
         assertThat(i.mainFactor()).isEqualTo("Energy");

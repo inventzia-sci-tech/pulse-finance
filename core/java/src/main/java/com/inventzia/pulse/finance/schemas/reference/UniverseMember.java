@@ -31,6 +31,7 @@ import java.util.Objects;
 public record UniverseMember(
     @JsonProperty(value = "memberKey", required = true) String memberKey,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "universeId", required = true) String universeId,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId
 ) implements Datum {
@@ -47,8 +48,8 @@ public record UniverseMember(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "memberKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return memberKey; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

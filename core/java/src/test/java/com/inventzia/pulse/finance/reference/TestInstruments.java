@@ -30,7 +30,7 @@ public final class TestInstruments {
                                 String currency, BigDecimal multiplier, int quantityScale,
                                 Integer priceScale, String exchangeId, String externalId,
                                 String mainFactor, String subFactor, String description) {
-        return new Instrument(instrumentId, asOfTime, instrumentType, currency, multiplier,
+        return new Instrument(instrumentId, asOfTime, asOfTime, instrumentType, currency, multiplier,
                               BigDecimal.ONE, null, quantityScale, priceScale, null, null,
                               exchangeId, mainFactor, subFactor, null, null, null, null, null,
                               null, null, null, null, null, null, null, null, null, null, null,

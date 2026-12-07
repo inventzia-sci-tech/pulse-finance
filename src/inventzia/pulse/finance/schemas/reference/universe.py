@@ -27,12 +27,14 @@ class Universe(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.Universe"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "universe_id"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     universe_id: str = Field(alias="universeId")
     """The universe's name: SP500, NDQ100, SHARIA_COMPLIANT, TRADED. Upper-case letters, digits and underscores, starting with a letter. The run configuration names the one a strategy trades"""
     as_of_time: int = Field(alias="asOfTime")
     """When this snapshot takes effect, in epoch milliseconds. Its members carry the same time"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     member_count: int = Field(alias="memberCount")
     """How many UniverseMember records belong to this snapshot. Positive"""
 
@@ -47,4 +49,4 @@ class Universe(BaseModel):
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time

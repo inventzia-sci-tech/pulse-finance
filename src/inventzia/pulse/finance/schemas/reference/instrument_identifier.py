@@ -27,12 +27,14 @@ class InstrumentIdentifier(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.InstrumentIdentifier"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "identifier_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     identifier_key: str = Field(alias="identifierKey")
     """The routing key: instrumentId and scheme joined by "|", CL_202409|IB_CONID. Redundant with the two fields below by construction, as accountingKey is, so that a later record for the same instrument and scheme replaces the earlier one under keyed routing while the components stay readable. Checked against them on load"""
     as_of_time: int = Field(alias="asOfTime")
     """When this identifier became effective, in epoch milliseconds, as Instrument.asOfTime"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     instrument_id: str = Field(alias="instrumentId")
     """The instrument this names. Must be an instrument in the same universe"""
     scheme: str
@@ -48,4 +50,4 @@ class InstrumentIdentifier(BaseModel):
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time

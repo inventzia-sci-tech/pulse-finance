@@ -161,12 +161,29 @@ class InstrumentCatalogTest {
         assertThat(Instrument.DATUM_KEY_FIELD)
                 .as("reference data keys on the instrument, not on an accounting identity")
                 .isEqualTo("instrumentId");
-        assertThat(Instrument.DATUM_TIME_FIELD).isEqualTo("asOfTime");
+        assertThat(Instrument.DATUM_TIME_FIELD).as("routed by when it was published; asOfTime is when it last changed").isEqualTo("publicationTime");
 
         DatumCodec codec = DatumCodec.instance();
         Instrument original = cl(1_000L, "1000.5");
         Instrument back = (Instrument) codec.fromTaggedJson(codec.toTaggedJson(original));
         assertThat(back.contractMultiplier()).isEqualByComparingTo(new BigDecimal("1000.5"));
         assertThat(back).isEqualTo(original);
+    }
+
+    @Test
+    void theSameDescriptionPublishedAgainLaterIsARedeliveryNotAConflict() {
+        // A resumed run's universe gateway publishes every instrument again, dated to its own start.
+        InstrumentCatalog catalog = new InstrumentCatalog();
+        Instrument first = cl(1_000L, "1000");
+        assertThat(catalog.accept(first)).isTrue();
+        Instrument republished = InstrumentCatalog.withPublicationTime(first, 9_000L);
+        assertThat(catalog.accept(republished)).as("redelivery").isFalse();
+        assertThat(catalog.specFor("CL")).get().extracting(InstrumentSpec::multiplier)
+                .isEqualTo(new BigDecimal("1000"));
+
+        Instrument changed = InstrumentCatalog.withPublicationTime(cl(1_000L, "500"), 9_000L);
+        assertThatThrownBy(() -> catalog.accept(changed))
+                .as("different terms under the same asOfTime are still a conflict")
+                .hasMessageContaining("both claim asOfTime 1000");
     }
 }

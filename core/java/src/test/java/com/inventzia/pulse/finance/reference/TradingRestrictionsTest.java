@@ -186,7 +186,7 @@ class TradingRestrictionsTest {
     @Test
     void aBadRecordIsRefused() {
         TradingRestrictions book = new TradingRestrictions();
-        assertThatThrownBy(() -> book.accept(new TradingRestriction("ALL|SPY", 1L, "ALL", "AAPL", "OPEN",
+        assertThatThrownBy(() -> book.accept(new TradingRestriction("ALL|SPY", 1L, 1L, "ALL", "AAPL", "OPEN",
                                                                     "SHORT_ONLY", null)))
                 .hasMessageContaining("restrictionKey 'ALL|SPY' does not match its fields, which give 'ALL|AAPL'")
                 .hasMessageContaining("shortSide 'SHORT_ONLY' is not OPEN, REDUCE_ONLY, FROZEN or CLOSE");

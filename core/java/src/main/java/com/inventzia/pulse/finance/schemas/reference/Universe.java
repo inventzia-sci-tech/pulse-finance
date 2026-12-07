@@ -34,6 +34,7 @@ import org.jspecify.annotations.Nullable;
 public record Universe(
     @JsonProperty(value = "universeId", required = true) String universeId,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "memberCount", required = true) int memberCount,
     @JsonProperty("description") @Nullable String description
 ) implements Datum {
@@ -48,8 +49,8 @@ public record Universe(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "universeId";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return universeId; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

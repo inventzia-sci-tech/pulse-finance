@@ -27,12 +27,14 @@ class UniverseMember(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.UniverseMember"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "member_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     member_key: str = Field(alias="memberKey")
     """The routing key: universeId and instrumentId joined by "|", SP500|AAPL. Redundant with the fields below by construction, as identifierKey is, and checked against them"""
     as_of_time: int = Field(alias="asOfTime")
     """The snapshot this membership belongs to: equal to its Universe record's asOfTime"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     universe_id: str = Field(alias="universeId")
     """The universe"""
     instrument_id: str = Field(alias="instrumentId")
@@ -46,4 +48,4 @@ class UniverseMember(BaseModel):
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time

@@ -28,12 +28,14 @@ class BrokerMapping(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.BrokerMapping"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "mapping_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     mapping_key: str = Field(alias="mappingKey")
     """The routing key: broker, level and subject joined by "|", IB|ROOT|CL or IB|INSTRUMENT|CL_202409. Redundant with the fields below by construction and checked against them"""
     as_of_time: int = Field(alias="asOfTime")
     """When this mapping takes effect, in epoch milliseconds"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     broker: str
     """The broker: IB. Upper-case letters, digits and underscores, starting with a letter"""
     level: str
@@ -62,4 +64,4 @@ class BrokerMapping(BaseModel):
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time

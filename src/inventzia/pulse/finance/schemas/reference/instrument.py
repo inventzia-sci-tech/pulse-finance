@@ -29,13 +29,15 @@ class Instrument(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.Instrument"
     TYPE_VERSION: ClassVar[int] = 2
     DATUM_KEY_FIELD:  ClassVar[str] = "instrument_id"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     instrument_id: str = Field(alias="instrumentId")
     """The instrument's own identifier, and the id that Execution, Cost and EventVoid already carry in their instrumentId field. Ports from the original's internalId, renamed because "internal" described where it came from rather than what it is, and because every other schema in this package calls the same thing instrumentId"""
     as_of_time: int = Field(alias="asOfTime")
-    """When this description became effective, in epoch milliseconds.
+    """When this description became effective, in epoch milliseconds: when the record last changed, which publicationTime may follow by months.
 Reference data is versioned by time rather than replaced in place: a multiplier or a currency can be corrected, and a tracker restored from a checkpoint must be interpretable under the description that was in force when its trades were booked. This field is what makes that possible in principle. It is not sufficient on its own, since D1 decided against an instrument-spec version for v1, so a consumer cannot yet detect that it is applying a description newer than the one a historical figure was computed under"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     instrument_type: str = Field(alias="instrumentType")
     """What kind of instrument this is: STK, ETF, FUT, OPT, IND, CASH (FX), BOND or CRYPTO.
 The codes the original's universe files used (its InstrumentTypes enum had only FUT and EQTY, while the files said STK, ETF, IND and CASH), with OPT, BOND and CRYPTO added. A string code, validated on load, while the generators have no enum support. The type decides which of the fields below are required and which must be empty"""
@@ -112,4 +114,4 @@ Ports from the original, where it is the hedging dimension: PosPnLPortfolio take
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time

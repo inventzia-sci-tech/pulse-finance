@@ -30,6 +30,8 @@ import java.math.BigDecimal;
  * stop resuming. The mapping is mechanical, not a guess:
  *
  * <ul>
+ *   <li>a record written before {@code publicationTime} existed gets it equal to its
+ *       {@code asOfTime}, which is what its routing time was;</li>
  *   <li>{@code multiplier} becomes {@code contractMultiplier}, and {@code priceUnitFactor} is 1,
  *       so the point value, the only figure the accounting used, is unchanged;</li>
  *   <li>{@code externalId} is dropped: version 2 holds alternate identifiers in their own records,
@@ -50,24 +52,39 @@ public final class InstrumentMigration {
 
     /** A tagged JSON record, upgraded if it is a version-1 instrument, otherwise as given. */
     public static String upgradeTagged(String taggedJson) {
-        if (!taggedJson.contains(Instrument.TYPE_ID) || !taggedJson.contains("\"multiplier\"")) {
+        if (!taggedJson.contains(Instrument.TYPE_ID)
+                || (taggedJson.contains("\"publicationTime\"") && !taggedJson.contains("\"multiplier\""))) {
             return taggedJson;                    // the cheap test first: journals are mostly fills
         }
         try {
             JsonNode envelope = TREE.readTree(taggedJson);
             if (!Instrument.TYPE_ID.equals(envelope.path("typeId").asText())
-                    || !(envelope.get("payload") instanceof ObjectNode payload)
-                    || !payload.has("multiplier") || payload.has("contractMultiplier")) {
+                    || !(envelope.get("payload") instanceof ObjectNode payload)) {
+                return taggedJson;
+            }
+            boolean v1 = payload.has("multiplier") && !payload.has("contractMultiplier");
+            boolean unpublished = !payload.has("publicationTime") && payload.has("asOfTime");
+            if (!v1 && !unpublished) {
                 return taggedJson;
             }
             ObjectNode upgraded = JsonNodeFactory.withExactBigDecimals(true).objectNode();
             payload.fields().forEachRemaining(f -> {
                 switch (f.getKey()) {
                     case "multiplier" -> {
-                        upgraded.set("contractMultiplier", f.getValue());
-                        upgraded.put("priceUnitFactor", BigDecimal.ONE);
+                        if (v1) {
+                            upgraded.set("contractMultiplier", f.getValue());
+                            upgraded.put("priceUnitFactor", BigDecimal.ONE);
+                        } else {
+                            upgraded.set(f.getKey(), f.getValue());
+                        }
                     }
-                    case "externalId" -> { }
+                    case "externalId" -> {
+                        if (!v1) upgraded.set(f.getKey(), f.getValue());
+                    }
+                    case "asOfTime" -> {
+                        upgraded.set(f.getKey(), f.getValue());
+                        if (unpublished) upgraded.set("publicationTime", f.getValue());
+                    }
                     default -> upgraded.set(f.getKey(), f.getValue());
                 }
             });

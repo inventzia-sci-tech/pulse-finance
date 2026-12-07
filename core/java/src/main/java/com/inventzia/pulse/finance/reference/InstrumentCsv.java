@@ -74,11 +74,14 @@ public final class InstrumentCsv {
     private InstrumentCsv() {
     }
 
-    /** The fields a file must have a column for: the schema's required ones. */
+    /** The field a file never carries: the gateway stamps it when it publishes. */
+    static final String PUBLICATION_TIME = "publicationTime";
+
+    /** The fields a file must have a column for: the schema's required ones but publicationTime. */
     public static Set<String> requiredColumns() {
         Set<String> out = new java.util.LinkedHashSet<>();
         for (RecordComponent c : FIELDS) {
-            if (!nullable(c)) out.add(c.getName());
+            if (!nullable(c) && !c.getName().equals(PUBLICATION_TIME)) out.add(c.getName());
         }
         return out;
     }
@@ -105,7 +108,10 @@ public final class InstrumentCsv {
         List<String> header = rows.get(0);
         Set<String> seen = new HashSet<>();
         for (String column : header) {
-            if (!BY_NAME.containsKey(column)) {
+            if (column.equals(PUBLICATION_TIME)) {
+                problems.add("line 1: column 'publicationTime' is not a file column; it is set when "
+                             + "the record is published, and asOfTime says when it last changed");
+            } else if (!BY_NAME.containsKey(column)) {
                 problems.add("line 1: unknown column '" + column + "'; columns are Instrument "
                              + "fields, named exactly as the schema names them");
             } else if (!seen.add(column)) {
@@ -165,9 +171,14 @@ public final class InstrumentCsv {
         Object[] args = new Object[FIELDS.length];
         Class<?>[] types = new Class<?>[FIELDS.length];
         boolean ok = true;
+        int publication = -1;
         for (int f = 0; f < FIELDS.length; f++) {
             RecordComponent c = FIELDS[f];
             types[f] = c.getType();
+            if (c.getName().equals(PUBLICATION_TIME)) {
+                publication = f;                 // stamped from asOfTime below
+                continue;
+            }
             String cell = cells.get(c.getName());
             if (cell == null || cell.isEmpty()) {
                 if (!nullable(c)) {
@@ -184,6 +195,8 @@ public final class InstrumentCsv {
             }
         }
         if (!ok) return null;
+        int asOf = java.util.Arrays.asList(FIELDS).indexOf(BY_NAME.get("asOfTime"));
+        args[publication] = args[asOf];          // until a gateway publishes it
         try {
             Constructor<Instrument> ctor = Instrument.class.getDeclaredConstructor(types);
             return ctor.newInstance(args);

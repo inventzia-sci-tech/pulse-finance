@@ -35,6 +35,15 @@ properties:
     format: int64
     description: >
       The snapshot this membership belongs to: equal to its Universe record's asOfTime.
+
+  publicationTime:
+    type: integer
+    format: int64
+    description: >
+      When this record was published, in epoch milliseconds: the routing time. A universe gateway
+      publishes everything in force at the run's start dated to the run's start, and a change
+      during the run at the moment it takes effect, so this is when a consumer learned of the
+      record. asOfTime, which it may follow by months, is when the record last changed.
     x-datum-time: true
 
   universeId:
@@ -50,6 +59,7 @@ properties:
 required:
   - memberKey
   - asOfTime
+  - publicationTime
   - universeId
   - instrumentId
 

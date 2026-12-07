@@ -34,6 +34,7 @@ import java.util.Objects;
 public record InstrumentIdentifier(
     @JsonProperty(value = "identifierKey", required = true) String identifierKey,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
     @JsonProperty(value = "scheme", required = true) String scheme,
     @JsonProperty(value = "value", required = true) String value
@@ -52,8 +53,8 @@ public record InstrumentIdentifier(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "identifierKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return identifierKey; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

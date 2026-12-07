@@ -77,7 +77,9 @@ public final class InstrumentCatalog {
         if (held != null && instrument.asOfTime() == held.asOfTime()) {
             // Same instant, different content: the same situation as a changed payload under an
             // already-seen event id, and resolvable only by whoever published both.
-            if (!held.source().equals(instrument)) {
+            // When it was published is not part of the description: a resumed run's universe
+            // gateway publishes the same instrument again, dated to the new run's start.
+            if (!sameDescription(held.source(), instrument)) {
                 throw new IllegalArgumentException(
                         "two different descriptions of instrument '" + instrument.instrumentId()
                         + "' both claim asOfTime " + instrument.asOfTime()
@@ -100,6 +102,23 @@ public final class InstrumentCatalog {
      * <p>Empty is not an error here: it is the signal that an arriving event must be held in
      * quarantine until its instrument is known, rather than booked against a guessed spec.
      */
+    /** Equal in every field but publicationTime. */
+    static boolean sameDescription(Instrument a, Instrument b) {
+        return withPublicationTime(a, 0L).equals(withPublicationTime(b, 0L));
+    }
+
+    /** The same description, published at another time. */
+    public static Instrument withPublicationTime(Instrument i, long publicationTime) {
+        return new Instrument(i.instrumentId(), i.asOfTime(), publicationTime, i.instrumentType(),
+                i.currency(), i.contractMultiplier(), i.priceUnitFactor(), i.tickSize(),
+                i.quantityScale(), i.priceScale(), i.roundLot(), i.oddLotAllowed(), i.exchangeId(),
+                i.mainFactor(), i.subFactor(), i.region(), i.rootSymbol(), i.underlyingId(),
+                i.baseAsset(), i.contractMonth(), i.lastTradeDate(), i.firstNoticeDate(),
+                i.settlementType(), i.strike(), i.optionRight(), i.exerciseStyle(), i.maturityDate(),
+                i.couponRate(), i.couponFrequency(), i.faceValue(), i.dayCountConvention(),
+                i.description());
+    }
+
     public Optional<InstrumentSpec> specFor(String instrumentId) {
         Entry e = byInstrumentId.get(Objects.requireNonNull(instrumentId, "instrumentId"));
         return e == null ? Optional.empty() : Optional.of(e.spec());

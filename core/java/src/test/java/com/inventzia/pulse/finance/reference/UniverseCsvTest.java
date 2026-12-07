@@ -199,13 +199,13 @@ class UniverseCsvTest {
     @Test
     void aSnapshotIsNotVisibleUntilItsLastMemberArrives() {
         UniverseSets s = new UniverseSets();
-        s.accept(new Universe("A", 1L, 2, null));
+        s.accept(new Universe("A", 1L, 1L, 2, null));
         s.accept(UniverseCsv.member("A", 1L, "AAPL"));
         assertThat(s.members("A")).as("half-delivered").isEmpty();
         s.accept(UniverseCsv.member("A", 1L, "CL_202409"));
         assertThat(s.members("A")).containsExactlyInAnyOrder("AAPL", "CL_202409");
 
-        s.accept(new Universe("A", 2L, 1, null));
+        s.accept(new Universe("A", 2L, 2L, 1, null));
         s.accept(UniverseCsv.member("A", 2L, "AAPL"));
         assertThat(s.members("A")).containsExactly("AAPL");
     }
@@ -213,9 +213,9 @@ class UniverseCsvTest {
     @Test
     void whileTheNextSnapshotAssemblesTheOldOneStaysInForce() {
         UniverseSets s = new UniverseSets();
-        s.accept(new Universe("A", 1L, 1, null));
+        s.accept(new Universe("A", 1L, 1L, 1, null));
         s.accept(UniverseCsv.member("A", 1L, "AAPL"));
-        s.accept(new Universe("A", 2L, 2, null));
+        s.accept(new Universe("A", 2L, 2L, 2, null));
         s.accept(UniverseCsv.member("A", 2L, "CL_202409"));
         assertThat(s.members("A")).containsExactly("AAPL");
     }
@@ -226,28 +226,28 @@ class UniverseCsvTest {
         assertThatThrownBy(() -> s.accept(UniverseCsv.member("A", 1L, "AAPL")))
                 .hasMessageContaining("belongs to no announced snapshot of A");
 
-        s.accept(new Universe("A", 5L, 1, null));
+        s.accept(new Universe("A", 5L, 5L, 1, null));
         assertThatThrownBy(() -> s.accept(UniverseCsv.member("A", 4L, "AAPL")))
                 .as("a member of another snapshot").hasMessageContaining("no announced snapshot");
-        assertThatThrownBy(() -> s.accept(new Universe("A", 6L, 1, null)))
+        assertThatThrownBy(() -> s.accept(new Universe("A", 6L, 6L, 1, null)))
                 .hasMessageContaining("still incomplete (0 of 1 members)");
         s.accept(UniverseCsv.member("A", 5L, "AAPL"));
         assertThatThrownBy(() -> s.accept(UniverseCsv.member("A", 5L, "CL_202409")))
                 .as("beyond the count").hasMessageContaining("no announced snapshot");
-        assertThatThrownBy(() -> s.accept(new Universe("A", 5L, 1, null)))
+        assertThatThrownBy(() -> s.accept(new Universe("A", 5L, 5L, 1, null)))
                 .hasMessageContaining("is not newer than the one in force");
-        assertThatThrownBy(() -> s.accept(new Universe("B", 1L, 0, null)))
+        assertThatThrownBy(() -> s.accept(new Universe("B", 1L, 1L, 0, null)))
                 .hasMessageContaining("a snapshot has at least one");
     }
 
     @Test
     void aDuplicateMemberOrAMismatchedKeyIsRefused() {
         UniverseSets s = new UniverseSets();
-        s.accept(new Universe("A", 1L, 2, null));
+        s.accept(new Universe("A", 1L, 1L, 2, null));
         s.accept(UniverseCsv.member("A", 1L, "AAPL"));
         assertThatThrownBy(() -> s.accept(UniverseCsv.member("A", 1L, "AAPL")))
                 .hasMessageContaining("member A|AAPL arrived twice");
-        assertThatThrownBy(() -> s.accept(new UniverseMember("A|SPY", 1L, "A", "CL_202409")))
+        assertThatThrownBy(() -> s.accept(new UniverseMember("A|SPY", 1L, 1L, "A", "CL_202409")))
                 .hasMessageContaining("memberKey 'A|SPY' does not match its fields, which give 'A|CL_202409'");
     }
 }

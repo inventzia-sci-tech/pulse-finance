@@ -97,7 +97,7 @@ class IdentifierCsvTest {
         InstrumentIdentifier first = records.get(0);
         assertThat(codec.fromTaggedJson(codec.toTaggedJson(first))).isEqualTo(first);
         assertThat(InstrumentIdentifier.DATUM_KEY_FIELD).isEqualTo("identifierKey");
-        assertThat(InstrumentIdentifier.DATUM_TIME_FIELD).isEqualTo("asOfTime");
+        assertThat(InstrumentIdentifier.DATUM_TIME_FIELD).isEqualTo("publicationTime");
     }
 
     @Test
@@ -219,7 +219,7 @@ class IdentifierCsvTest {
 
     @Test
     void aKeyThatDisagreesWithItsFieldsIsRefused() {
-        InstrumentIdentifier wrong = new InstrumentIdentifier("CL_202409|KIBOT", 1L, "CL_202409",
+        InstrumentIdentifier wrong = new InstrumentIdentifier("CL_202409|KIBOT", 1L, 1L, "CL_202409",
                                                               "YAHOO", "CLU24.NYM");
         assertThatThrownBy(() -> new IdentifierMap().accept(wrong))
                 .hasMessageContaining("identifierKey 'CL_202409|KIBOT' does not match its fields, "

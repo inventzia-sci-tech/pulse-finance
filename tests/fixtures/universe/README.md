@@ -23,6 +23,12 @@ represented, not as market data to trade on.
   particular (a contract's cutoff dates, a stock's routing). The Treasury has no IB mapping, so a
   completeness check has a gap to find; the CL root changes data stream on 2024-06-03. Cutoff dates
   are illustrative, placed before each contract's last trade date as IB's would be.
+- `timeline_2024-03-01_2024-06-30.jsonl`: what the Java `UniverseGateway` publishes from the five
+  files above over a run from 2024-03-01 to 2024-06-30, as tagged JSON: the opening image dated to
+  the run's start (126 records), then the changes dated during the run (18). Pinned by the Java
+  `UniverseTimelineFixtureTest` and replayed by the Python `test_universe_client.py`, so both
+  languages' universe clients are tested on the same stream. Regenerate after an intended change
+  with `mvn test -Dtest=UniverseTimelineFixtureTest -Dpulse.regenFixtures=true`.
 
 **Which values are real.** The ISIN, CUSIP and SEDOL codes have valid check digits, verified
 independently of the loader, and are believed to be the instruments' real codes. The IB contract ids

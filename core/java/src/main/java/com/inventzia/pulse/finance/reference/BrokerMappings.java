@@ -93,13 +93,26 @@ public final class BrokerMappings {
 
     private final Map<String, String> rootOf = new HashMap<>();
     private final Map<String, BrokerMapping> inForce = new HashMap<>();
+    private final boolean requireKnownSubjects;
 
-    /** Over the instrument master. */
+    /** Over the instrument master, refusing a mapping whose subject the master lacks. */
     public BrokerMappings(Collection<Instrument> instruments) {
-        for (Instrument i : instruments) {
-            if (i.rootSymbol() != null) rootOf.put(i.instrumentId(), i.rootSymbol());
-            else rootOf.put(i.instrumentId(), null);
-        }
+        this(instruments, true);
+    }
+
+    /**
+     * Over the instruments known so far. A client that subscribes to part of a universe receives
+     * mappings for instruments it never sees; with {@code requireKnownSubjects} false it keeps them
+     * rather than failing, and {@link #resolve} still refuses an instrument it does not know.
+     */
+    public BrokerMappings(Collection<Instrument> instruments, boolean requireKnownSubjects) {
+        this.requireKnownSubjects = requireKnownSubjects;
+        instruments.forEach(this::addInstrument);
+    }
+
+    /** An instrument has become known, as when a universe actor receives one mid-run. */
+    public void addInstrument(Instrument i) {
+        rootOf.put(i.instrumentId(), i.rootSymbol());
     }
 
     /** The routing key: {@code IB|ROOT|CL}. */
@@ -146,10 +159,10 @@ public final class BrokerMappings {
     public void accept(BrokerMapping m) {
         Objects.requireNonNull(m, "mapping");
         List<String> v = new ArrayList<>(violations(m));
-        if (INSTRUMENT.equals(m.level()) && !rootOf.containsKey(m.subject())) {
+        if (requireKnownSubjects && INSTRUMENT.equals(m.level()) && !rootOf.containsKey(m.subject())) {
             v.add("instrument '" + m.subject() + "' is not in the master");
         }
-        if (ROOT.equals(m.level()) && !rootOf.containsValue(m.subject())) {
+        if (requireKnownSubjects && ROOT.equals(m.level()) && !rootOf.containsValue(m.subject())) {
             v.add("root '" + m.subject() + "' is the rootSymbol of no instrument in the master");
         }
         if (!v.isEmpty()) {

@@ -101,7 +101,7 @@ public final class UniverseCsv {
 
     /** A membership with its key derived from its components. */
     public static UniverseMember member(String universeId, long asOfTime, String instrumentId) {
-        return new UniverseMember(memberKey(universeId, instrumentId), asOfTime, universeId,
+        return new UniverseMember(memberKey(universeId, instrumentId), asOfTime, asOfTime, universeId,
                                   instrumentId);
     }
 
@@ -194,7 +194,7 @@ public final class UniverseCsv {
         for (Map.Entry<String, Map<String, Integer>> e : members.entrySet()) {
             String universe = nameOf.get(e.getKey());
             long asOf = timeOf.get(e.getKey());
-            universes.add(new Universe(universe, asOf, e.getValue().size(), descriptionOf.get(e.getKey())));
+            universes.add(new Universe(universe, asOf, asOf, e.getValue().size(), descriptionOf.get(e.getKey())));
             for (String instrument : e.getValue().keySet()) out.add(member(universe, asOf, instrument));
         }
         return new Contents(universes, out);

@@ -11,7 +11,7 @@
  */
 package com.inventzia.pulse.finance.manager;
 
-import com.inventzia.pulse.beacon.core.AbstractActor;
+import com.inventzia.pulse.finance.universe.UniverseActor;
 import com.inventzia.pulse.beacon.core.ActorFailurePolicy;
 import com.inventzia.pulse.beacon.core.Topic;
 import com.inventzia.pulse.data.datum.Datum;
@@ -89,7 +89,7 @@ import java.util.Optional;
  * {@link ActorFailurePolicy#ESSENTIAL}, which is how an accounting actor should be registered, that
  * fails the run, so nothing downstream keeps running on books that have stopped.
  */
-public class PositionManagerActor extends AbstractActor {
+public class PositionManagerActor extends UniverseActor {
 
     private final PositionManager manager;
     private final Topic<PositionState> stateTopic;      // nullable: publication is optional
@@ -200,8 +200,24 @@ public class PositionManagerActor extends AbstractActor {
         }
     }
 
+    /**
+     * A universe record has reached the view. Only an instrument concerns the books: it goes
+     * through the same path as before, journalled and able to release held fills. Identifiers,
+     * memberships, restrictions and broker mappings stay in the view for whoever needs them.
+     */
     @Override
-    public <P extends Datum> void onEvent(Topic<P> topic, P payload) {
+    protected <P extends Datum> void onUniverseChange(Topic<P> topic, P record) {
+        if (record instanceof Instrument) {
+            process(topic, record);
+        }
+    }
+
+    @Override
+    protected <P extends Datum> void onData(Topic<P> topic, P payload) {
+        process(topic, payload);
+    }
+
+    private <P extends Datum> void process(Topic<P> topic, P payload) {
         dispatchTime = payload.getDatumTime();
         // A resumed run owes what its predecessor booked and never delivered. Discharged on the
         // first dispatch rather than at start-up, so the points go out on a running bus under this

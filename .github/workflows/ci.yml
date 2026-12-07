@@ -62,7 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           pip install -q pytest
-          python -m pytest tests/ -q --ignore=tests/test_generated_bindings.py
+          python -m pytest tests/ -q --ignore=tests/test_generated_bindings.py \
+                                     --ignore=tests/test_universe_client.py
 
   # ---------------------------------------------------------------------------
   # Generator reproducibility. Distinct from SPI compatibility: two generator
@@ -110,6 +111,21 @@ jobs:
           set -euo pipefail
           pip install -q pytest ./pulse-data
           python -m pytest pulse-finance/tests/test_generated_bindings.py -q
+
+      # The Python universe client needs BeaconActor, so pulse-beacon's Python package, at the pinned
+      # revision. --no-deps: pulse-data is already installed from the pinned checkout above.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PULSE_BEACON_REPO }}
+          ref: ${{ env.PULSE_BEACON_REF }}
+          path: pulse-beacon
+          token: ${{ secrets.CI_PAT || github.token }}
+
+      - name: The Python universe client, on the Java gateway's stream
+        run: |
+          set -euo pipefail
+          pip install -q --no-deps ./pulse-beacon
+          python -m pytest pulse-finance/tests/test_universe_client.py -q
 
   # ---------------------------------------------------------------------------
   # The Java module, including the accounting kernel against the shared fixtures.

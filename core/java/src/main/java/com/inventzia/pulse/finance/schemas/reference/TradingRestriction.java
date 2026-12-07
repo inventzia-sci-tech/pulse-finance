@@ -34,6 +34,7 @@ import org.jspecify.annotations.Nullable;
 public record TradingRestriction(
     @JsonProperty(value = "restrictionKey", required = true) String restrictionKey,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "scope", required = true) String scope,
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
     @JsonProperty(value = "longSide", required = true) String longSide,
@@ -55,8 +56,8 @@ public record TradingRestriction(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "restrictionKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return restrictionKey; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

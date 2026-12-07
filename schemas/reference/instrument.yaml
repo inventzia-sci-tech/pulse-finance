@@ -82,7 +82,8 @@ properties:
     type: integer
     format: int64
     description: >
-      When this description became effective, in epoch milliseconds.
+      When this description became effective, in epoch milliseconds: when the record last
+      changed, which publicationTime may follow by months.
 
       Reference data is versioned by time rather than replaced in place: a multiplier or a currency
       can be corrected, and a tracker restored from a checkpoint must be interpretable under the
@@ -90,6 +91,15 @@ properties:
       possible in principle. It is not sufficient on its own, since D1 decided against an
       instrument-spec version for v1, so a consumer cannot yet detect that it is applying a
       description newer than the one a historical figure was computed under.
+
+  publicationTime:
+    type: integer
+    format: int64
+    description: >
+      When this record was published, in epoch milliseconds: the routing time. A universe gateway
+      publishes everything in force at the run's start dated to the run's start, and a change
+      during the run at the moment it takes effect, so this is when a consumer learned of the
+      record. asOfTime, which it may follow by months, is when the record last changed.
     x-datum-time: true
 
   instrumentType:
@@ -313,6 +323,7 @@ properties:
 required:
   - instrumentId
   - asOfTime
+  - publicationTime
   - instrumentType
   - currency
   - contractMultiplier

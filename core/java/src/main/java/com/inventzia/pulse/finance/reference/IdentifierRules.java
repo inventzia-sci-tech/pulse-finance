@@ -49,8 +49,8 @@ public final class IdentifierRules {
     /** A record with its key derived from its components. */
     public static InstrumentIdentifier of(String instrumentId, long asOfTime, String scheme,
                                           String value) {
-        return new InstrumentIdentifier(key(instrumentId, scheme), asOfTime, instrumentId, scheme,
-                                        value);
+        return new InstrumentIdentifier(key(instrumentId, scheme), asOfTime, asOfTime, instrumentId,
+                                        scheme, value);
     }
 
     /** Every rule this record breaks, each naming the field; empty when it is valid. */

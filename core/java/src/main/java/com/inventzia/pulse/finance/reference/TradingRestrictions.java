@@ -124,7 +124,7 @@ public final class TradingRestrictions {
     /** A record with its key derived from its components. */
     public static TradingRestriction of(String scope, String instrumentId, long asOfTime,
                                         SideState longSide, SideState shortSide, String reason) {
-        return new TradingRestriction(key(scope, instrumentId), asOfTime, scope, instrumentId,
+        return new TradingRestriction(key(scope, instrumentId), asOfTime, asOfTime, scope, instrumentId,
                                       longSide.name(), shortSide.name(), reason);
     }
 

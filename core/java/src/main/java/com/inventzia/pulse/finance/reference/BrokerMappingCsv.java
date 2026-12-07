@@ -107,7 +107,7 @@ public final class BrokerMappingCsv {
             if ((!c.get(8).isEmpty() && longCut == null) || (!c.get(9).isEmpty() && shortCut == null)) ok = false;
             if (!ok) continue;
 
-            BrokerMapping m = new BrokerMapping(BrokerMappings.key(broker, level, subject), asOf, broker,
+            BrokerMapping m = new BrokerMapping(BrokerMappings.key(broker, level, subject), asOf, asOf, broker,
                     level, subject, blankToNull(c.get(4)), blankToNull(c.get(5)), blankToNull(c.get(6)),
                     blankToNull(c.get(7)), longCut, shortCut);
             for (String v : BrokerMappings.violations(m)) problems.add("line " + line + ": " + v);

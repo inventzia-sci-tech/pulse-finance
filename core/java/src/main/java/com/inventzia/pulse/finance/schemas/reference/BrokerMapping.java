@@ -35,6 +35,7 @@ import org.jspecify.annotations.Nullable;
 public record BrokerMapping(
     @JsonProperty(value = "mappingKey", required = true) String mappingKey,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "broker", required = true) String broker,
     @JsonProperty(value = "level", required = true) String level,
     @JsonProperty(value = "subject", required = true) String subject,
@@ -59,8 +60,8 @@ public record BrokerMapping(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "mappingKey";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return mappingKey; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

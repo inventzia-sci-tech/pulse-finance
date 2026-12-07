@@ -40,6 +40,7 @@ import org.jspecify.annotations.Nullable;
 public record Instrument(
     @JsonProperty(value = "instrumentId", required = true) String instrumentId,
     @JsonProperty(value = "asOfTime", required = true) long asOfTime,
+    @JsonProperty(value = "publicationTime", required = true) long publicationTime,
     @JsonProperty(value = "instrumentType", required = true) String instrumentType,
     @JsonProperty(value = "currency", required = true) String currency,
     @JsonProperty(value = "contractMultiplier", required = true) BigDecimal contractMultiplier,
@@ -85,8 +86,8 @@ public record Instrument(
     /** Record component carrying the routing key ({@code x-datum-key}). */
     public static final String DATUM_KEY_FIELD  = "instrumentId";
     /** Record component carrying the routing time ({@code x-datum-time}). */
-    public static final String DATUM_TIME_FIELD = "asOfTime";
+    public static final String DATUM_TIME_FIELD = "publicationTime";
 
     @Override public String getDatumKey()  { return instrumentId; }
-    @Override public long   getDatumTime() { return asOfTime; }
+    @Override public long   getDatumTime() { return publicationTime; }
 }

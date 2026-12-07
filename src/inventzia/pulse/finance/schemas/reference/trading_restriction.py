@@ -27,12 +27,14 @@ class TradingRestriction(BaseModel):
     TYPE_ID:      ClassVar[str] = "com.inventzia.pulse.finance.schemas.reference.TradingRestriction"
     TYPE_VERSION: ClassVar[int] = 1
     DATUM_KEY_FIELD:  ClassVar[str] = "restriction_key"
-    DATUM_TIME_FIELD: ClassVar[str] = "as_of_time"
+    DATUM_TIME_FIELD: ClassVar[str] = "publication_time"
 
     restriction_key: str = Field(alias="restrictionKey")
     """The routing key: scope and instrumentId joined by "|", ALL|VOD or EGERIA|AAPL. Redundant with the fields below by construction and checked against them"""
     as_of_time: int = Field(alias="asOfTime")
     """When this restriction takes effect, in epoch milliseconds"""
+    publication_time: int = Field(alias="publicationTime")
+    """When this record was published, in epoch milliseconds: the routing time. A universe gateway publishes everything in force at the run's start dated to the run's start, and a change during the run at the moment it takes effect, so this is when a consumer learned of the record. asOfTime, which it may follow by months, is when the record last changed"""
     scope: str
     """ALL for the firm-wide list, or the strategyId it binds"""
     instrument_id: str = Field(alias="instrumentId")
@@ -53,4 +55,4 @@ class TradingRestriction(BaseModel):
 
     @property
     def datum_time(self) -> int:
-        return self.as_of_time
+        return self.publication_time
