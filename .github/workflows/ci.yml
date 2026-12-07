@@ -121,7 +121,11 @@ jobs:
           path: pulse-beacon
           token: ${{ secrets.CI_PAT || github.token }}
 
+      # The test needs only beacon's pure-Python BeaconActor, not its JPype runtime, so the wheel is
+      # built jar-less on purpose, which beacon's build guard allows only when asked explicitly.
       - name: The Python universe client, on the Java gateway's stream
+        env:
+          PULSE_ALLOW_NO_RUNTIME_JAR: '1'
         run: |
           set -euo pipefail
           pip install -q --no-deps ./pulse-beacon
