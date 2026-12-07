@@ -30,8 +30,10 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 sys.dont_write_bytecode = True
 
-from inventzia.pulse.data.datum.codec import from_tagged_json
+from inventzia.pulse.data.datum.codec import TaggedCodec
+from inventzia.pulse.data.datum.registry import build_registry
 from inventzia.pulse.data.schemas.platform.heart_beat import HeartBeat
+from inventzia.pulse.finance.schemas.provider import FinanceDatumTypeProvider
 from inventzia.pulse.finance.schemas.reference.broker_mapping import BrokerMapping
 from inventzia.pulse.finance.schemas.reference.instrument_identifier import InstrumentIdentifier
 from inventzia.pulse.finance.schemas.reference.trading_restriction import TradingRestriction
@@ -53,7 +55,11 @@ START = t("2024-03-01T00:00:00Z")
 
 @pytest.fixture(scope="module")
 def timeline():
-    return [from_tagged_json(line) for line in _TIMELINE.read_text().splitlines() if line]
+    # An explicit registry rather than entry-point discovery: this checkout's finance sources are on
+    # the path but the package is not installed, so discovery would find no finance provider (and
+    # would only appear to work where a stale local build left an egg-info under src/).
+    codec = TaggedCodec(build_registry([FinanceDatumTypeProvider()]))
+    return [codec.from_tagged_json(line) for line in _TIMELINE.read_text().splitlines() if line]
 
 
 class Probe(UniverseActor):
